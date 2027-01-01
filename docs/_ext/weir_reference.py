@@ -3,13 +3,15 @@
 Four parts of the site are written from the code each time it is built, and
 are not committed, so they can't go stale:
 
-* **Diagnostics:** one page per code in ``weir.diagnostics.EXPLANATIONS`` and, for the Pine
-  importer's ``P`` codes, ``weir.pine.diagnostics.EXPLANATIONS`` (their examples are scripts, ``<code>.pine``). The
+* **Diagnostics:** one page per code in ``weir.diagnostics.EXPLANATIONS``, for ``weir lint`` (design 0029) in
+  ``weir.lint.EXPLANATIONS``, and for the Pine importer's ``P`` codes in
+  ``weir.pine.diagnostics.EXPLANATIONS`` (their examples are scripts, ``<code>.pine``). The
   page holds the explanation verbatim (the text ``weir explain`` prints) and an
   example: the file ``docs/reference/diagnostics/<code>.py``, run as the site
   is built, with the report it produced. An example must raise ``WeirError``
   with exactly its code, or (a run-time or compile-time warning) warn with it;
-  anything else fails the build. A code whose explanation begins "No longer
+  anything else fails the build. An ``L`` code's example is linted, never
+  run, and must give that code and no other. A code whose explanation begins "No longer
   raised" is retired and needs no example. A live code without an example
   fails the build unless it is in ``NO_EXAMPLE`` with a reason.
 * **Operators:** one entry per name in ``weir.__all__``, in the groups of
@@ -17,7 +19,7 @@ are not committed, so they can't go stale:
   export in no group, a name in two groups, or a group naming something that
   isn't exported fails the build. Each entry has a permanent anchor, its name
   (``/reference/operators/#ema``, D14).
-* **Submodules:** the public names of the nine public submodules
+* **Submodules:** the public names of the public submodules
   (``SUBMODULES``), and what is private (``PRIVATE_ATTRIBUTES``; design
   0042, D1 and D2). A name that is gone, a module whose
   ``__all__`` says otherwise, or a module of the package that is neither public
@@ -57,12 +59,13 @@ CLI_PAGE = "reference/command-line.md"
 DIAGNOSTICS_DIR = "reference/diagnostics"
 
 RETIRED = "No longer raised"
-EXAMPLE_FILE = re.compile(r"W\d{4}\.py|P\d{4}\.pine")
+EXAMPLE_FILE = re.compile(r"[WL]\d{4}\.py|P\d{4}\.pine")
 
 # Live codes that have no example yet, each with the reason. Empty when every code has one.
 NO_EXAMPLE: dict[str, str] = {
     "W0920": "no `weir.ta` definition has been found wrong yet, so no program can produce this warning; "
              "the first entry in `weir.ta`'s table of superseded definitions brings its example.",
+    "L0100": "it is never a finding.",
 }
 
 FAMILIES = [
@@ -72,6 +75,7 @@ FAMILIES = [
     ("W04", "Signal and strategy definitions"),
     ("W05", "Saving and sweeping"),
     ("W09", "Warnings"),
+    ("L01", "`weir lint`, lookahead in pandas code"),
     ("P00", "Importing Pine Script: the source"),
     ("P01", "Importing Pine Script: the language"),
     ("P02", "Importing Pine Script: lookahead"),
@@ -87,7 +91,8 @@ GROUPS: list[tuple[str, str, list[str]]] = [
     ("Defining signals", "The decorator, what it returns, and the program it compiles to.",
      ["signal", "Signal", "LiveSignal", "IR", "Expr", "engine", "load_state"]),
     ("Unit annotations", "The types a signal's inputs and output are annotated with.",
-     ["Price", "Volume", "Notional", "Ratio", "Bool", "Category", "AdjustedPrice", "AdjustedVolume", "Time",
+     ["Price", "Volume", "Notional", "Ratio", "Bool", "Category", "AdjustedPrice", "AdjustedVolume",
+      "BackAdjustedPrice", "Time",
       "Duration"]),
     ("Lags and changes", "", ["lag", "lead", "diff", "pct_change", "log_return"]),
     ("Rolling windows", "Statistics over the last `n` rows, or over a time window `t`.",
@@ -111,45 +116,61 @@ GROUPS: list[tuple[str, str, list[str]]] = [
     ("Higher timeframes", "", ["timeframe", "Timeframe"]),
     ("Event tables", "", ["Events"]),
     ("Cross-sections and survivorship", "Operators across the instruments of a panel.",
-     ["cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_sum", "cs_top", "cs_bottom", "has_next",
-      "is_last_bar", "will_delist"]),
+     ["cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_sum", "cs_top", "cs_bottom",
+      "cs_quantile", "cs_median", "cs_std", "cs_winsorize", "cs_bucket", "cs_regression",
+      "cs_residual", "has_next", "is_last_bar", "will_delist"]),
     ("Strategies and orders", "",
-     ["strategy", "Strategy", "Orders", "Costs", "Capacity", "Margin", "Result", "PanelResult", "from_entry",
-      "limit", "stop", "stop_limit", "trail", "Breakeven"]),
+     ["strategy", "Strategy", "Orders", "Trade", "Costs", "Capacity", "Margin", "Result", "PanelResult", "from_entry",
+      "limit", "stop", "stop_limit", "trail", "Breakeven", "part", "leg"]),
     ("Position sizing", "", ["units", "contracts", "notional", "percent_of_equity", "risk"]),
     ("Portfolios", "", ["portfolio", "Portfolio", "Weights", "PortfolioResult"]),
     ("Research and data checks", "",
-     ["sweep", "SweepResult", "Returns", "check_data", "CheckReport", "research"]),
+     ["sweep", "SweepResult", "dataset", "Dataset", "Returns", "check_data", "CheckReport", "research"]),
+    ("Training sets", "Features and labels for a model, from one function that keeps them apart.",
+     ["training_set", "TrainingSet"]),
+    ("Data larger than memory", "Backtests that read their data in chunks.",
+     ["read_parquet", "chunks", "Chunks", "ChunkedResult"]),
     ("Errors and snapshots", "",
      ["WeirError", "WeirWarning", "EngineWarning", "explain_error", "SnapshotError", "WrongProgramError",
       "WrongKindError", "UnsupportedVersionError", "CorruptSnapshotError", "TruncatedSnapshotError"]),
-    ("Submodules", "Imported with the package: `from weir import ta`.", ["ta", "margin", "actions", "pine"]),
+    ("Submodules", "Imported with the package: `from weir import ta`.", ["ta", "margin", "actions", "labels", "ml", "pine"]),
 ]
 
 PROVISIONAL = "**Provisional.** "   # how a provisional submodule's intro starts
 
-# The nine public submodules (design 0042, Appendix A, and `run` and `pine`, added later): (module, intro, public names).
+# The public submodules (design 0042, Appendix A, and those added later): (module, intro, public names).
 # `None` means its `__all__`.
 SUBMODULES: list[tuple[str, str, list[str] | None]] = [
     ("research", "Judging a signal or a backtest, outside `@signal`.",
      ["stats", "random_entry_control", "forward_returns", "information_coefficient", "fragility", "deflated_sharpe",
       "effective_trials", "ic_series", "pbo", "walk_forward", "random_settings", "choice", "integers", "uniform",
       "loguniform"]),
+    ("factor", "What each quantile bucket of a signal earned, outside `@signal`.", None),
     ("ta", "TradingView-style indicators.", None),
     ("pine", "Strategies written in Pine Script, imported as Weir source. See [the guide](../guides/pine-import.md).", None),
     ("margin", "Perpetual funding as a column of the bars.", ["funding_per_bar"]),
     ("actions", "Splits, dividends and rolls for adjusted prices.",
-     ["events", "unadjust", "split_column", "from_factor"]),
+     ["events", "unadjust", "split_column", "cash_column", "from_factor"]),
     ("account_rules", "A prop firm's evaluation rules, for `@strategy(account_rules=)`.",
      ["AccountRules", "DailyLoss", "MaxDrawdown", "before_close"]),
+    ("labels", "Labels for a `@training_set`.", None),
+    ("ml", "Training data for a model, and splits whose labels don't leak.", None),
     ("calendars", "Daily bars put on a calendar's sessions. `Calendar` itself is in `weir`.", ["restamp_daily"]),
     ("futures", PROVISIONAL + "The names below, `futures=` and what needs it (`roll_costs=`, `roll_fill=`, "
      "`contracts=`, `with_futures()`, `Margin.per_contract()`) may change in a 1.x feature release, with a changelog entry. Saved "
      "futures programs and their snapshots keep working, with the same outputs.",
      ["Futures", "Spec", "Roll", "Chain", "Margin", "NQ", "MNQ", "ES", "MES", "cme_equity_index_expiry",
       "check_continuous"]),
+    ("ledger", "Tracked datasets (`weir.dataset`): whether a plain frame of their rows is recorded too.", ["recognise"]),
     ("run", PROVISIONAL + "Paper trading. The names below, `weir run` and `weir replay` may change in a 1.x feature "
      "release, with a changelog entry. So may the files a run writes.", None),
+    ("reconcile", PROVISIONAL + "Real fills against the model's; it may change in a 1.x feature release, with a "
+     "changelog entry. `weir.reconcile` is the module: its function is "
+     "`weir.reconcile.reconcile`.", None),
+    ("reconcile_adapters", PROVISIONAL + "Files exported from a broker, as a fill record for `weir.reconcile`; it "
+     "may change in a 1.x feature release, with a changelog entry.", None),
+    ("lint", PROVISIONAL + "What `weir lint` finds in pandas code, as objects. It reads files and never runs them. The names "
+     "below and `weir lint` may change in a 1.x feature release, with a changelog entry.", None),
 ]
 
 # How a private module's docstring says so.
@@ -163,11 +184,11 @@ _COMPILED = ("fn", "event_inputs", "output_type")
 PRIVATE_ATTRIBUTES: dict[str, tuple] = {
     "IR": (ALL_BUT, "to_text"),
     "Expr": ("op", "args", "params", "ty", "coef", "level", "dev", "gate", "in_step", "clocks", "loc", "out_types",
-             "restated", "scan"),
+             "restated", "scan", "horizon", "leads", "pinned"),
     "Signal": _COMPILED,
-    "Strategy": (*_COMPILED, "costs_used", "DELIST_INPUT", "ENTRY_INPUT", "MARGIN_CLOSE", "ROLL_INPUTS",
+    "Strategy": (*_COMPILED, "costs_used", "CASH_INPUT", "size_used", "DELIST_INPUT", "ENTRY_INPUT", "MARGIN_CLOSE", "ROLL_INPUTS",
                  "SPLIT_INPUT", "TIME_INPUT"),
-    "Portfolio": (*_COMPILED, "DELIST_INPUT", "SPLIT_INPUT", "TIME_INPUT"),
+    "Portfolio": (*_COMPILED, "CASH_INPUT", "DELIST_INPUT", "SPLIT_INPUT", "TIME_INPUT"),
     "Calendar": (ALL_BUT, "session", "exchange"),   # its constructors, with Calendar(...) itself
     "TimeTable": (ALL_BUT,),                        # by_time(...) makes one
     "Capacity": ("params",),
@@ -198,6 +219,8 @@ PRIVATE_ATTRIBUTES: dict[str, tuple] = {
     "run.FollowBars": ("ended", "files", "format", "given", "grid", "instrument", "live", "name", "path", "poll",
                        "replaced", "subscribe", "time", "time_given", "torn", "unfinished", "unsure"),
     "run.PaperBroker": ("book", "executions", "name"),
+    "reconcile.Fills": ("rows",),
+    "reconcile.SimBroker": (ALL_BUT, "fills"),
 }
 SHOWN_AS = {
     "units.Type": "a unit, such as `Price` or `Price(tick=0.01)`",
@@ -474,7 +497,7 @@ def private_section() -> list[str]:
            "Everything else is private, and may change in any release:", "",
            "- **Other modules**, such as `weir.orders` or `weir.engine_py`. Write `from weir import Costs`, not "
            "`from weir.orders import Costs`.",
-           "- **Other names in the nine submodules**, and any other name that starts with an underscore.",
+           "- **Other names in the public submodules**, and any other name that starts with an underscore.",
            "- **The class of an object Weir returns, when `weir` doesn't export it** (`weir.live.LivePanel`, for one). "
            "The object's attributes are public.",
            "- **Text:** the wording of warnings and errors, `repr`, what `explain()` prints, and pickles.",
@@ -490,7 +513,7 @@ def private_section() -> list[str]:
 def submodules_page(weir) -> str:
     check_submodules(weir)
     out = ["# Submodules", "",
-           "`weir` exports most of what you need: see [Operators](operators.md). These nine submodules hold the rest "
+           "`weir` exports most of what you need: see [Operators](operators.md). These submodules hold the rest "
            "of the public API. Each public name is here with its signature and docstring, generated from the code when "
            "the site is built. An entry's address is permanent: `submodules/#research.stats`.", ""]
     out += [f"- [`weir.{mod}`](#weir{mod})" + (" (provisional)" if intro.startswith(PROVISIONAL) else "")
@@ -540,14 +563,31 @@ class ExampleError(Exception):
     """An example that doesn't produce its code."""
 
 
+def lint_example(path: str, code: str) -> tuple[str, str]:
+    """Lint an example file, without running it; return ("lint", the report)."""
+    import_weir()
+    from weir import lint
+    name = os.path.basename(path)
+    with open(path, encoding="utf-8") as f:
+        source = f.read()
+    findings = lint.lint_source(source, name)
+    if {f.code for f in findings} != {code}:
+        raise ExampleError(f"{name} gives {', '.join(str(f.code) for f in findings) or 'nothing'}, not {code}")
+    lines = source.split("\n")
+    return "lint", "\n\n".join(lint._render(f, lines[f.line - 1], color=False) for f in findings)
+
+
 def run_example(path: str, code: str) -> tuple[str, str]:
-    """Run an example file; return ("error" | "warning", the report it produced).
+    """Run an example file; return ("error" | "warning" | "check", the report it produced). An ``L`` code's is linted instead.
 
     The file runs in this process under its own name (``W0101.py``), so a
     report's location line reads ``--> W0101.py:5:12``. Raises ``ExampleError``
-    unless it raises ``WeirError`` with exactly ``code``, or warns with
+    unless it raises ``WeirError`` with exactly ``code``, warns with ``code``,
+    or stops at a ``weir.check_data(..., strict=True)`` that finds exactly
     ``code``. Its printed output is discarded.
     """
+    if code.startswith("L"):
+        return lint_example(path, code)
     weir = import_weir()
     from weir.diagnostics import WeirError, render_all
 
@@ -570,6 +610,9 @@ def run_example(path: str, code: str) -> tuple[str, str]:
                     raise ExampleError(f"{name} raised {', '.join(e.codes)}, not {code}:\n{e}") from None
                 return "error", render_all(e.diagnostics, color=False).strip("\n")
             except Exception as e:
+                if (isinstance(e, ValueError) and str(e).startswith("weir.check_data found:")
+                        and set(re.findall(r"^  (W\d{4}): ", str(e), re.M)) == {code}):
+                    return "check", f"ValueError: {e}"
                 raise ExampleError(f"{name} raised {type(e).__name__}, not WeirError {code}: {e}") from e
     finally:
         os.chdir(old_cwd)
@@ -612,11 +655,11 @@ def example_path(code: str, examples_dir: str = EXAMPLES) -> str:
 
 
 def all_explanations() -> dict:
-    """Weir's codes and the Pine importer's."""
+    """The compiler's, the linter's and the Pine importer's."""
     import_weir()
-    from weir.diagnostics import EXPLANATIONS
+    from weir import diagnostics, lint
     from weir.pine.diagnostics import EXPLANATIONS as PINE
-    return {**EXPLANATIONS, **PINE}
+    return {**diagnostics.EXPLANATIONS, **lint.EXPLANATIONS, **PINE}
 
 
 def is_retired(explanation: str) -> bool:
@@ -640,7 +683,7 @@ def check_examples(explanations: dict, examples_dir: str = EXAMPLES, no_example:
         if code in files and code in no_example:
             problems.append(f"{code} has an example and a NO_EXAMPLE reason: remove the reason")
     for code in sorted((files | set(no_example)) - set(explanations)):
-        problems.append(f"{code} has an example or a reason but no explanation in weir.diagnostics or weir.pine.diagnostics")
+        problems.append(f"{code} has an example or a reason but no explanation in weir.diagnostics, weir.lint or weir.pine.diagnostics")
     if problems:
         raise ValueError("the diagnostics reference: " + "; ".join(problems))
 
@@ -656,8 +699,8 @@ def diagnostic_page(code: str, explanation: str, example: tuple[str, str, str] |
         source, kind, report = example
         pine = code.startswith("P")
         out += ["## Example", "", "```pine" if pine else "```python", source.rstrip("\n"), "```", "",
-                ("is refused with:" if pine else "fails to compile with:") if kind == "error" else
-                "is imported with a warning:" if pine else "warns:", "",
+                {"error": "is refused with:" if pine else "fails to compile with:", "check": "raises:",
+                 "lint": "`weir lint` reports:"}.get(kind, "is imported with a warning:" if pine else "warns:"), "",
                 "```text", report, "```", ""]
     elif no_example:
         out += ["## Example", "", f"None yet: {no_example}", ""]
@@ -668,7 +711,7 @@ def diagnostics_index(explanations: dict) -> str:
     out = ["# Diagnostics", "",
            "Every code Weir reports, with the explanation `weir explain` prints and a small program that "
            "produces it. Errors stop a signal compiling; warnings (`W09`, and a few others) are raised while "
-           "it runs. The `P` codes come from [importing a Pine Script strategy](../../guides/pine-import.md). Generated from the code when the site is built; an address such as "
+           "it runs; `L` codes come from `weir lint`, which reads pandas code, and `P` codes from [importing a Pine Script strategy](../../guides/pine-import.md). Generated from the code when the site is built; an address such as "
            "`diagnostics/W0101/` is permanent.", ""]
     for prefix, name in FAMILIES:
         codes = [c for c in sorted(explanations) if c.startswith(prefix)]

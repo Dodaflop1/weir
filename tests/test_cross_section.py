@@ -284,10 +284,8 @@ def row_schedule(sig: Signal, df: pd.DataFrame) -> np.ndarray:
         lanes = [j for j in range(N) if g.presence[t, j]]
         for i, node in enumerate(nodes):
             if node.op in engine_py.CS_OPS:
-                has_by, has_among = engine_py.cs_slots(nodes, node)
                 col = lambda a: [vals[j][a] if g.presence[t, j] else math.nan for j in range(N)]  # noqa: E731
-                r = engine_py.cs_row(node.op, node.params, col(node.args[0]), col(node.args[1]) if has_by else None,
-                                     col(node.args[2]) if has_among else None, list(g.presence[t]))
+                r = engine_py.cs_node_row(nodes, node, col, list(g.presence[t]))
                 for j in lanes:
                     vals[j][i] = r[j]
                 continue

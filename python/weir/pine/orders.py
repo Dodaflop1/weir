@@ -19,8 +19,8 @@ OPPOSITE = {FLAT: IN, IN: FLAT, LONG: NOT_LONG, NOT_LONG: LONG, SHORT: NOT_SHORT
 MIRROR = {"<": ">", ">": "<", "<=": ">=", ">=": "<=", "==": "==", "!=": "!="}
 SIZE, AVERAGE, OPEN = "strategy.position_size", "strategy.position_avg_price", "strategy.opentrades"
 CLOCK = ("time", "bar_index")
-FORMS = ["Weir's rules can't read their position (design 0014, D1). The importer recognises a flat or in-position "
-         "guard on an order,", "the position's side, and exit levels relative to the entry price"]
+FORMS = ["the importer recognises a flat or in-position guard on an order, the position's side, and exit levels relative",
+         "to the entry price. To write other rules by hand, give the strategy a `Trade` parameter"]
 MARGIN = "v6 asks for 100% margin by default: TradingView cuts or refuses what the account can't cover, Weir doesn't"
 
 
@@ -124,7 +124,7 @@ def settings(an: Analyzer) -> Settings:
 
     number = (int, float)
     if value("pyramiding", number, 0) > 0:
-        refuse("P0302", "`pyramiding` adds to an open position; Weir holds one position at a time",
+        refuse("P0302", "`pyramiding` adds to an open position, which the importer doesn't translate",
                given["pyramiding"].span, "more than one entry")
     if value("close_entries_rule", str, "FIFO") != "FIFO":
         refuse("P0302", "`close_entries_rule` other than \"FIFO\"", given["close_entries_rule"].span, "this rule")

@@ -45,8 +45,8 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "python"))
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-from weir import (Costs, Orders, Price, Ratio, Time, Volume, WeirWarning, contracts, ema, ffill, fillna,  # noqa: E402
-                  from_entry, lag, limit, maximum, notional, percent_of_equity, rolling_max, rolling_mean,
+from weir import (Costs, Orders, Price, Ratio, Time, Trade, Volume, WeirWarning, contracts, ema, ffill,  # noqa: E402
+                  fillna, from_entry, lag, limit, maximum, notional, percent_of_equity, rolling_max, rolling_mean,
                   rolling_sum, scan, session_close, session_open, signal, strategy, timeframe, weekday, where)
 from weir.research import random_entry_control  # noqa: E402
 
@@ -295,6 +295,25 @@ def tasc_strategy(*, slip=0.0, capital=1_000.0, bar="1h"):
         friday_close = session_close(t, "16:00", NY, bar=bar) & (weekday(t, NY) == 4.0)
         return Orders(entry=where(monday, 1.0, 0.0), entry_type=limit(open * 0.99),
                       target=from_entry(where(first, 0.01, NAN)), breakeven=from_entry(-0.005),
+                      exit_on_close=friday_close)
+
+    return tasc_trades
+
+
+def tasc_trade_strategy(*, slip=0.0, capital=1_000.0, bar="1h"):
+    """`tasc_strategy` with the script's own logic: rules that read the trade (design 0036, phase 4) instead of
+    `from_entry` levels. Pine keeps a "filled now" flag and moves the target itself: `trade.filled` and `trade.bars`
+    say whether the entry has filled, `trade.worst` whether price has been 0.5% below it since. The two give the same
+    trades and equity, bit for bit (tests/test_trade_state.py)."""
+    @strategy(size=percent_of_equity(10), costs=Costs(slippage=slip), capital=capital)
+    def tasc_trades(t: Time, open: Price, high: Price, low: Price, close: Price, trade: Trade) -> Orders:
+        first = session_open(t, "09:30", NY)
+        monday = first & (weekday(t, NY) == 0.0)
+        friday_close = session_close(t, "16:00", NY, bar=bar) & (weekday(t, NY) == 4.0)
+        in_trade = trade.filled | (trade.bars >= 1)
+        dropped = trade.worst < trade.entry_price * 0.995
+        target = where(dropped, trade.entry_price, where(first & in_trade, trade.entry_price * 1.01, NAN))
+        return Orders(entry=where(monday, 1.0, 0.0), entry_type=limit(open * 0.99), target=target,
                       exit_on_close=friday_close)
 
     return tasc_trades

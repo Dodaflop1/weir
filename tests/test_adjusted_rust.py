@@ -83,13 +83,22 @@ class Compatibility(unittest.TestCase):
         # design 0038's futures chains and rolls (phases 1 and 2), merged since, add their codes' explanations
         account |= {f"p1_explain_W0{c}" for c in (240, 241, 242, 964, 965, 966, 967, 968, 969)}
         account.add("p1_explain_W0977")  # design 0030's phase 2, merged since: a score's interval assumes independence
+        account |= {"p1_explain_" + c for c in ("W0108", "W0109", "W0110", "W0978", "W0979", "W0981", "W0982")}  # design 0030: training sets
+        account |= {f"p1_explain_W0{c}" for c in (226, 227, 228, 229, 921, 922)}  # design 0024: cross-sectional research
         account.add("p1_explain_W0219")  # design 0020's phase 3, merged since: a split pushed twice
         account |= {"p1_explain_W0923", "p1_explain_W0924"}  # design 0026's fragility report (phase 1)
         account.add("p1_explain_W0243")  # design 0038's phase 3: a chain that disagrees with the program's table
         account.add("p1_explain_W0980")  # LUC-165: an old exchange_calendars closes the CME day late
         account.add("p1_explain_W0948")  # LUC-179: a paper run's bars that never came
+        account |= {"p1_explain_W0945", "p1_explain_W0946"}  # design 0031: real fills against the model's
+        account |= {f"p1_explain_W0{c}" for c in (925, 926, 927, 928, 929)}  # design 0027's dataset ledger
+        account |= {f"p1_explain_{c}" for c in ("W0233", "W0952", "W0953", "W0954")}  # design 0036's phase 3: sizing
+        account |= {f"p1_explain_{c}" for c in ("W0230", "W0231")}  # design 0036's phase 4: trade state
+        account |= {f"p1_explain_{c}" for c in ("W0956",)}  # design 0036's phase 5: scaling
+        account |= {f"p1_explain_{c}" for c in ("W0949", "W0957")}  # design 0036, §18: a trade without its stop, a dead entry
         account |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
         account |= {f"p1_explain_W0{c}" for c in (937, 938, 939, 983, 984)}  # how a table is laid out
+        account |= {"p1_explain_W0935", "p1_explain_W0936"}  # design 0028's calendar checks (phase 2)
         self.assertEqual(sorted(set(now) ^ set(before)), sorted(account))
         now = {k: v for k, v in now.items() if k not in account}
         import calendar_fields_compat
@@ -108,11 +117,14 @@ class Compatibility(unittest.TestCase):
             now[k] = before[k]
         changed = [k for k in before if now[k] != before[k]]
         # LUC-150, merged since: W0220's and W0221's explanations name where `restated=` really is
+        # design 0020's phase 5: W0214 to W0216 say what a back-adjusted price may do
+        # W0232, W0405: design 0036's phase 5 adds a paragraph to each: test_scaling checks the rest
         # the documentation check before 0.9.0 corrects these explanations; W0209 says when a Category must hold codes
         # W0913 names liquidations too (0022 §13); W0903: a tick the live panel already had; W0930 to W0933, the data
         # checks', say that a signal skips them
-        reworded = {f"p1_explain_W{c:04}" for c in (105, 209, 212, 301, 401, 402, 501, 934, 903, 913, 930, 931, 932, 933)}
-        self.assertEqual(sorted(changed), sorted({"p1_explain_W0217", "p1_explain_W0220", "p1_explain_W0221"} | reworded))
+        reworded = {f"p1_explain_W{c:04}" for c in (105, 209, 212, 214, 215, 216, 301, 401, 402, 501, 934, 903, 913, 930, 931, 932, 933)}
+        self.assertEqual(sorted(changed), sorted({"p1_explain_W0217", "p1_explain_W0220", "p1_explain_W0221", "p1_explain_W0232",
+                                                  "p1_explain_W0405"} | reworded))
         self.assertTrue(any(k.startswith("adj_strategy") and v["warned"] != wsha("") for k, v in now.items()))
 
 

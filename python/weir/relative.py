@@ -158,7 +158,7 @@ def _counted(equity, ruined=...):
     return live, ruined
 
 
-def resampled(s, freq, how):
+def resampled(s, freq, how, origin=None):
     """``getattr(s.resample(freq), how)()``, also where pandas can't make its grid because a midnight it needs is
     skipped or repeated by the clocks: the data's first day (São Paulo and Havana, 4 November 2018), or a label. Where
     pandas can, the result is its own. Otherwise:
@@ -169,10 +169,21 @@ def resampled(s, freq, how):
       its day), and a label moves to the first instant of its day.
 
     Every period of a result comes from here (``research.py`` can't be changed, as a live shadow run hashes it: see
-    ``stats``)."""
+    ``stats``).
+
+    ``origin``, a naive UTC time: where bins that pandas counts from the data's first day count from instead (hours and
+    shorter, and days without a time zone), so a part of the data has the periods of the whole (design 0027)."""
     import pandas as pd
+    if origin is not None:
+        step = pd.tseries.frequencies.to_offset(freq)
+        day, tz = isinstance(step, pd.offsets.Day), s.index.tz
+        if (day and tz is not None) or not isinstance(step, (pd.offsets.Tick, pd.offsets.Day)):
+            origin = None  # on the calendar: the same wherever the data starts
+        elif tz is not None:  # by the clock
+            out = resampled(s.set_axis(s.index.tz_convert("UTC").tz_localize(None)), freq, how, origin)
+            return out.set_axis(out.index.tz_localize("UTC").tz_convert(tz))
     try:
-        return getattr(s.resample(freq), how)()
+        return getattr(s.resample(freq, **({} if origin is None else {"origin": origin})), how)()
     except Exception as e:     # a ValueError, or pytz's own errors before pandas 3, which aren't
         text = f"{type(e).__name__} {e}".lower()
         if s.index.tz is None or not any(x in text for x in ("nonexistent", "ambiguous", "infer dst")):

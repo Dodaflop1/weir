@@ -153,3 +153,39 @@ fn a_long_panels_memory_grows_with_its_cells_not_the_grid() {
         assert!(d1 > 2 * base, "{name}: dense {d1} bytes, long {base}");
     }
 }
+
+/// The peak of a panel run given in chunks of `step` grid rows (design 0032): a chunk's cells and output, the lanes'
+/// state and the engine's buffers. The whole panel's columns are made outside it.
+fn chunked_peak(p: &Program, d: &(Vec<usize>, Vec<usize>, Vec<Vec<f64>>), lanes: usize, rows: usize, step: usize)
+                -> isize {
+    let (row, lane, cols) = d;
+    peak_of(|| {
+        let mut run = p.panel_batch_run(lanes);
+        for r0 in (0..rows).step_by(step) {
+            let r1 = (r0 + step).min(rows);
+            let (a, b) = (row.partition_point(|&r| r < r0), row.partition_point(|&r| r < r1));
+            let at: Vec<usize> = row[a..b].iter().map(|r| r - r0).collect();
+            let refs: Vec<&[f64]> = cols.iter().map(|c| &c[a..b]).collect();
+            let mut out = vec![0.0; p.outputs().len() * (b - a)];
+            run.run(&refs, &at, &lane[a..b], r1 - r0, &mut out).unwrap();
+        }
+    })
+}
+
+/// Design 0032, §5: a run in chunks holds one chunk, however many there are.
+#[test]
+#[cfg_attr(miri, ignore = "over 2 minutes under Miri")]
+fn a_chunked_runs_memory_does_not_grow_with_the_number_of_chunks() {
+    let (lanes, rows, step) = (40, 1_000, 200);
+    for name in ["v8_panel_strategy.weir-ir", "v7_panel_cs.weir-ir", "v9_portfolio.weir-ir"] {
+        let p = golden(name);
+        // every lane on every other row, so each chunk holds the same number of cells
+        let few = cells(&p, lanes, rows / 4, rows);
+        let many = cells(&p, lanes, 10 * rows / 4, 10 * rows);
+        let (five, fifty) = (chunked_peak(&p, &few, lanes, rows, step), chunked_peak(&p, &many, lanes, 10 * rows, step));
+        assert!(five > 0);
+        assert!((fifty as f64) < 1.10 * five as f64, "{name}: {five} bytes over 5 chunks, {fifty} over 50");
+        let whole = chunked_peak(&p, &many, lanes, 10 * rows, 10 * rows);
+        assert!(whole > 4 * fifty, "{name}: {fifty} bytes in chunks, {whole} in one call");
+    }
+}

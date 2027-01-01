@@ -41,10 +41,12 @@ from concurrent.futures.process import BrokenProcessPool
 
 import numpy as np
 
-from . import categories, checks, engine_py, frames
+from . import categories, checks, engine_py, frames, ledger
 from .compiler import Layout, Signal, _engine
 from .diagnostics import WeirWarning
-from .orders import EXIT2_EMPTY, Strategy, roll_fills
+from .labels import LabelsNotLive, TrainingSet, live_error
+from .orders import EXIT2_EMPTY, SCALED_FILL_COLUMNS, Strategy, roll_fills
+from .scaling import closed_positions, is_scaled, slot_count
 from .portfolio import Portfolio, PortfolioResult
 from .relative import from_opening, resampled
 from .snapshot import fingerprint as _ir_fingerprint
@@ -123,14 +125,18 @@ def _same_setting(a: dict, b: dict) -> bool:
     return True
 
 
-def _build(make, setting) -> tuple:
-    """``make(**setting)`` as (program, extra columns)."""
-    out = make(**setting)
+def _build(make, setting, recorded: bool = False) -> tuple:
+    """``make(**setting)`` as (program, extra columns). ``recorded``: for a sweep in a dataset's ledger (design 0027),
+    so a backtest the factory makes is part of it."""
+    with ledger.inside(recorded):
+        out = make(**setting)
     extra = {}
     if isinstance(out, tuple):
         if len(out) != 2 or not isinstance(out[1], dict):
             raise TypeError("make(**setting) must return a program, or (program, {column name: values})")
         out, extra = out
+    if isinstance(out, TrainingSet):
+        raise live_error(out.name, "`weir.sweep`")
     if not isinstance(out, Signal):
         raise TypeError(f"make(**setting) must return a @strategy, @portfolio or @signal (or (program, columns)), "
                         f"not {type(out).__name__}")
@@ -292,8 +298,9 @@ class _Last:
     ``last()`` picks, its last non-NaN value, so the result is the same series
     bit for bit. An index out of time order goes to pandas every time."""
 
-    def __init__(self, freq):
+    def __init__(self, freq, resample=None):
         self.freq = freq
+        self.binned = resample or (lambda e, how: resampled(e, freq, how))  # a dataset's grid has its own (design 0027)
         self.bins: OrderedDict = OrderedDict()
 
     def __call__(self, e):
@@ -302,14 +309,14 @@ class _Last:
         idx = e.index
         n = len(idx)
         if n == 0 or not idx.is_monotonic_increasing:
-            return resampled(e, self.freq, "last")
+            return self.binned(e, "last")
         key = (n, idx.asi8[0], idx.asi8[-1])
         got = self.bins.get(key)
         if got is not None:
             self.bins.move_to_end(key)
         else:
             pos = pd.Series(np.arange(n, dtype=np.float64), index=idx)
-            first, last = resampled(pos, self.freq, "min"), resampled(pos, self.freq, "max")
+            first, last = self.binned(pos, "min"), self.binned(pos, "max")
             ok = np.flatnonzero(first.notna().to_numpy())
             got = self.bins[key] = (first.index, ok, first.to_numpy()[ok].astype(np.int64),
                                     last.to_numpy()[ok].astype(np.int64))
@@ -521,6 +528,8 @@ def _outputs(prog, layout: Layout):
         names = _PANEL_STRATEGY_COLUMNS + tuple(n for n in _EXIT2_COLUMNS if n in pos)
         if getattr(prog, "capacity", None) is not None:  # design 0021: partial exits (§3.3)
             names += _CAPACITY_TRADE_COLUMNS
+        if is_scaled(pos):  # design 0036, phase 5
+            names += tuple(n for n in SCALED_FILL_COLUMNS if n in pos and n not in names)
     else:
         return None
     if not all(n in pos for n in names):  # e.g. a strategy without sleeves: the reduction says why it can't run
@@ -607,7 +616,7 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
     # what a capacity broker holds changes on a split's bar too (design 0020)
     split = (np.asarray(layout.arrays[[n for n, _ in prog.inputs].index(prog.SPLIT_INPUT)] if layout.kind is None
                         else layout.long.src[prog.SPLIT_INPUT], dtype=float)
-             if prog.splits and prog.capacity is not None else None)
+             if prog.splits and (prog.capacity is not None or is_scaled(pos)) else None)
     if layout.kind is None:
         T = out.shape[1]
 
@@ -618,8 +627,10 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
         index = _single_index(layout, T)
         equity = pd.Series(out[pos["equity"]], index=index, name="equity")
         checks.warn(checks.strategy_fills(col, layout.cache.get("checks"), prog.capacity,  # W0934
-                                          exit2="exit2_price" in pos))
-        if prog.capacity is not None:
+                                          slots=slot_count(pos)))
+        if is_scaled(pos):  # design 0036, phase 5: a trade is a position, from flat to flat
+            _, x, pnl = closed_positions(col, pos, split=split)
+        elif prog.capacity is not None:
             _, x, pnl = capacity_closed_trades(col, split=split)
         else:
             rolls = roll_fills(lambda n: out[pos[n]] if n in pos else None)  # a futures strategy's (design 0038)
@@ -653,8 +664,10 @@ def reduce_outputs(prog, layout: Layout, out: np.ndarray, *, periods=252, freq="
             return out[j][at] if j is not None else np.full(len(at), EXIT2_EMPTY[name])
 
         checks.warn(checks.strategy_fills(col, layout.cache.get("checks"), prog.capacity, at,  # W0934
-                                          exit2="exit2_price" in pos))
-        if prog.capacity is not None:
+                                          slots=slot_count(pos)))
+        if is_scaled(pos):
+            e, x, pnl = closed_positions(col, pos, group=lane_lm, split=None if split is None else split[at])
+        elif prog.capacity is not None:
             e, x, pnl = capacity_closed_trades(col, group=lane_lm, split=None if split is None else split[at])
         else:
             e, x, pnl = closed_trades(col("entry_price"), col("exit_price"), col("exit_reason"), col("trade_pnl"),
@@ -680,6 +693,8 @@ class _Context:
     def __init__(self, token, make, data, cols, engine, score, periods, freq, keep, local_top):
         self.token, self.make, self.data, self.cols, self.engine = token, make, data, cols, engine
         self.score, self.periods, self.freq, self.keep, self.local_top = score, periods, freq, keep, local_top
+        self.recorded = False  # on a tracked dataset (design 0027)
+        self.ledger = None  # and its grid, when its periods aren't the sweep's
 
 
 _CONTEXTS: dict = {}
@@ -718,7 +733,7 @@ def _key(sharpe, row):
 def _run_one(ctx, row, setting, built, threshold) -> dict:
     """One setting: build (unless given), lay out (shared), run, reduce."""
     try:
-        prog, extra = built if built is not None else _build(ctx.make, setting)
+        prog, extra = built if built is not None else _build(ctx.make, setting, ctx.recorded)
         layout = _layout(ctx, prog, extra, _digest(extra))
         sel = _outputs(prog, layout)  # a panel stores only the columns the reduction reads (phase 5)
         absent = prog._absent_fills() if isinstance(prog, Portfolio) else None
@@ -733,6 +748,8 @@ def _run_one(ctx, row, setting, built, threshold) -> dict:
            "exits": _counts(red["exit_period"]), "short": bool(red.get("short", False))}
     key = _key(red["stats"]["sharpe"], row)
     eq = red["equity"]
+    if ctx.ledger is not None and eq is not None:
+        res["ledger"] = ctx.ledger.returns(eq)
     if ctx.keep and eq is not None and key is not None and (threshold is None or key > threshold):
         send = True
         if ctx.local_top:  # a bounded heap per worker process: only a curve in its own top `keep` can be kept
@@ -874,6 +891,7 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
 
     Returns a :class:`SweepResult`. Every row equals its setting run alone,
     ``make(**s).backtest(data).stats(periods, freq)``, bit for bit (D13)."""
+    frames.whole_table(data, "a sweep")
     import pandas as pd
 
     if errors not in ("record", "raise"):
@@ -884,6 +902,8 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
         raise ValueError(f"keep= must be a whole number of at least 0, not {keep!r}")
     if chunk is not None and (isinstance(chunk, bool) or not isinstance(chunk, (int, np.integer)) or chunk < 1):
         raise ValueError(f"chunk= must be a whole number of at least 1, not {chunk!r}")
+    if isinstance(make, TrainingSet):
+        raise live_error(make.name, "`weir.sweep`")
     rows, names = _expand(grid, settings)
     ref_row = None
     if reference is not None:
@@ -903,12 +923,16 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
     method = _start_method(start_method) if mode == "processes" else None
     cols = dict(columns or {})
     token = uuid.uuid4().hex
+    data, recorder = ledger.enter(None, data, cols)
     ctx = _Context(token, make, data, cols, engine, score, periods, freq, keep, mode == "processes")
+    if recorder is not None:
+        ctx.recorded, ctx.ledger = True, recorder.reducer(freq)
     n = len(rows)
     errs: list = [None] * n
     same_as: list = [None] * n
     fps: list = [None] * n
     results: list = [None] * n
+    keys: list = [(None, None)] * n  # each distinct setting's fingerprint and hash, for a dataset's ledger
     kind = None
     assembly = _Assembly(n, keep)
     msgs = _Warnings()
@@ -926,7 +950,9 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
     try:
         for i, s in enumerate(rows):
             try:
-                built = _build(make, s)
+                built = _build(make, s, ctx.recorded)
+            except LabelsNotLive:  # a training set (design 0030): what is swept is wrong, not this setting
+                raise
             except Exception as e:  # noqa: BLE001
                 failed(i, e)
                 continue
@@ -939,6 +965,8 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
                 if kind is not None and k != kind:
                     raise TypeError(f"setting {i} gives a {k}, but the sweep's first setting a {kind}")
                 key, fps[i] = _program_key(*built)
+                if recorder is not None:
+                    keys[i] = ledger.setting_key(key, fps[i], built, cols)
             except Exception as e:  # noqa: BLE001
                 failed(i, e)
                 continue
@@ -974,6 +1002,9 @@ def sweep(make, data=None, *, grid=None, settings=None, reference=None, score=No
         short = sum(res._short)  # the rows whose interval _score_stats made NaN as too short (_score_short)
         if short:
             warnings.warn(_short_score_warning(short, res.horizon, "the score"), WeirWarning, stacklevel=2)
+    if recorder is not None:
+        recorder.sweep(res, results, keys)
+        res._recorder = recorder
     return res
 
 
@@ -982,8 +1013,9 @@ def _take(ctx, got, assembly, results, errs, errors, rows):
         i = res["row"]
         if "error" in res:
             if errors == "raise":  # the setting alone, here, raises the real exception
-                prog, extra = _build(ctx.make, rows[i])
-                prog.backtest(ctx.data, engine=ctx.engine, **{**ctx.cols, **extra})
+                prog, extra = _build(ctx.make, rows[i], ctx.recorded)
+                with ledger.inside():
+                    prog.backtest(ctx.data, engine=ctx.engine, **{**ctx.cols, **extra})
                 raise RuntimeError(f"setting {i} {rows[i]} failed: {res['error']}")
             errs[i] = res["error"]
             continue
@@ -1562,6 +1594,7 @@ _DEFAULT = object()  # walk_forward's switch_cost: holdings, or none for a signa
 
 
 # ----------------------------------------------------------------------------- phase 3: best vs best
+@ledger.inside()
 def _control_one(token, row, setting, runs, seed, start, capture=True):
     """One sampled setting's control runs (§4.6, §17): the Sharpe of its
     unshifted rerun, and its Sharpe in each run ``j``, its real entries moved
@@ -1831,13 +1864,14 @@ class SweepResult:
         self._same_as = same_as
         self._curves = assembly.curves
         self.keep = assembly.keep
+        self._recorder = None  # on a tracked dataset (design 0027): its line in the ledger
         return self
 
     # --- rows -------------------------------------------------------------------------------
     def _built(self, i):
         if not 0 <= i < len(self.settings):
             raise IndexError(f"no setting {i}; the sweep has {len(self.settings)}")
-        return _build(self._make, self.settings[i])
+        return _build(self._make, self.settings[i], self._recorder is not None)
 
     def program(self, i):
         """Setting *i*'s compiled program: ``.save(path)``, ``.live()``, ``.backtest(other_data)``.
@@ -1862,7 +1896,8 @@ class SweepResult:
         sweep's bits (D13). A strategy gives a ``Result`` or ``PanelResult``, a
         portfolio a ``PortfolioResult``, a signal its ``backtest`` output."""
         prog, extra = self._built(i)
-        return prog.backtest(self._data, engine=self._engine, **{**self._cols, **extra})
+        with ledger.inside():  # a rerun of a setting the sweep has recorded
+            return prog.backtest(self._data, engine=self._engine, **{**self._cols, **extra})
 
     def curve(self, i):
         """The per-bar equity of setting *i*, if it is among the ``keep``
@@ -1918,6 +1953,8 @@ class SweepResult:
         blocks, so fewer than 30 horizons of periods, these are NaN, with
         W0977; with just ten, ``p_max`` reads about 12%."""
         from .overfitting import _overlap_block, deflated_sharpe
+        if self._recorder is not None:
+            self._recorder.warn_more()  # W0929
         if self.horizon is not None:
             kw.setdefault("block", _overlap_block(self.horizon))
         return deflated_sharpe(self._valid(), **kw)
@@ -2146,6 +2183,13 @@ class SweepResult:
             if self.horizon is not None:
                 out["dsr_serial"] = math.nan
             notes.append(f"deflated_sharpe: {e}")
+        if self._recorder is not None:
+            try:
+                got = self._recorder.report(out.get("best"))
+                out.update(got)
+                notes.append(f"ledger: p_max_ledger is valid for one look; the ledger has {got['looks']} so far")
+            except ValueError as e:
+                notes.append(f"ledger: {e}")
         try:
             out["pbo"] = self.pbo(blocks=blocks)["pbo"]
         except ValueError as e:

@@ -1,4 +1,5 @@
-"""Command-line interface for Weir: ``python -m weir explain``, ``check``, ``run``, ``replay`` and ``import-pine``."""
+"""Command-line interface for Weir: ``python -m weir explain``, ``check``, ``lint``, ``run``, ``replay`` and
+``import-pine``."""
 
 from __future__ import annotations
 
@@ -17,11 +18,18 @@ from .diagnostics import EXPLANATIONS, WeirError, explain_error
 
 
 def _cmd_explain(code: str) -> int:
+    from . import lint
+    if code.upper() in lint.EXPLANATIONS:
+        print(lint.EXPLANATIONS[code.upper()])
+        return 0
     msg = explain_error(code)
     if code.upper() not in EXPLANATIONS and msg == f"no explanation for {code}":
         print(msg, file=sys.stderr)
         return 1
     print(msg)
+    if code.upper() in lint.TWINS:      # not part of the explanation, so not on stdout
+        sys.stdout.flush()
+        print(f"see also: {lint.TWINS[code.upper()]}", file=sys.stderr)
     return 0
 
 
@@ -189,6 +197,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_check.add_argument("files", nargs="+", metavar="FILE", help="Python file(s) to check.")
 
+    from . import lint
+    lint.add_parser(sub)
     from .run.cli import add_parsers, exits_with_4
     add_parsers(sub)
     from .pine.cli import add_parser
@@ -207,6 +217,9 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_explain(args.code)
     if args.cmd == "check":
         return _cmd_check(args.files)
+    if args.cmd == "lint":
+        from . import lint
+        return lint.command(args)
     if args.cmd in ("run", "replay"):
         from .run import cli
         return (cli.cmd_run if args.cmd == "run" else cli.cmd_replay)(args)

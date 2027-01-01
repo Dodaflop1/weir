@@ -18,6 +18,7 @@ import math
 import numbers
 import re
 from fractions import Fraction
+from typing import NamedTuple
 
 import numpy as np
 
@@ -25,7 +26,7 @@ from . import _numpy_calls, durations
 from .diagnostics import Diagnostic, Loc, WeirError, caller_loc
 from .durations import is_duration as _is_duration
 from .ticks import MAX_TICKS, NEAREST_TIES_UP, ticks_to_price
-from .units import (CASH_ADJ, ERROR, MAX_TICK_PART, SPLIT_ADJ, Bool, Category, Duration, Price, Ratio, Time, Type,
+from .units import (BACK_ADJUSTED, CASH_ADJ, ERROR, MAX_TICK_PART, SPLIT_ADJ, Bool, Category, Duration, Price, Ratio, Time, Type,
                     Volume, decimal_fraction, tick_fits, tick_text)
 
 # ---------------------------------------------------------------------------
@@ -38,6 +39,12 @@ _TIME_INPUTS: list[list] = []
 # The `weir.ta` functions called while a signal is traced (innermost signal
 # last), for `explain()` (design 0019, D10).
 _TA_USES: list[set] = []
+# Design 0030: whether `lead` is legal in the function being traced (innermost trace last): a dict while a training
+# set's own function runs (`weir.labels`), None in every signal, strategy and portfolio.
+_TRAINING: list = []
+# The cross-sectional ops of the signal being traced (innermost last) whose groups may hold too few members, or a
+# singular regression, to do what they say: a `CsCheck` each (design 0024, D9 and D11; W0921, W0922).
+_CS_CHECKS: list[list] = []
 
 
 def report(diag: Diagnostic) -> None:
@@ -54,7 +61,7 @@ class Expr:
     reference lists) are private."""
 
     __slots__ = ("op", "args", "params", "ty", "loc", "scan", "out_types", "clocks", "dev", "gate", "in_step",
-                 "restated", "level", "coef")
+                 "restated", "level", "coef", "horizon", "pinned", "leads")
     __array_priority__ = 1000  # make numpy scalars defer to our operators
     __hash__ = object.__hash__
 
@@ -79,9 +86,14 @@ class Expr:
         # `level` (design 0038, §3.5): in a futures program, the raw input a value is a contract-level price of
         # (`"low"`), or None. Only a futures program's raw inputs are marked, so nothing else changes.
         _infer_level(self)
+        # `horizon` (design 0030, D1): a label's rows until it is known, 0 for an ordinary value; `pinned`, why `lag`
+        # never lowers it (`"cs"`: it compares instruments; `"barrier"`: a triple barrier), or None; `leads`, whether a
+        # `lead` is anywhere below it.
+        _infer_label(self)
 
     def __repr__(self) -> str:
-        return f"<weir series {self.op} : {self.ty.name}>"
+        ty = f"Label[{self.ty.name}, {self.horizon}]" if self.horizon else self.ty.name
+        return f"<weir series {self.op} : {ty}>"
 
     def __array_function__(self, func, types, args, kwargs):
         """NumPy's functions, such as ``np.median(close)``: refused, unless they work value by value."""
@@ -514,7 +526,8 @@ STATEFUL = {"lag", "rsum", "rmean", "rvar", "rstd", "rmin", "rmax", "ema", "cums
 _TIMED = {"trsum", "trmean", "trvar", "trstd", "trmin", "trmax", "tema", "trord", "trco"}
 # Ops that always run on the base rows, whatever clocks their inputs read.
 _BASE_ONLY = {"input", "cal", "broker", "portfolio", "cs_account", "cs_rank", "cs_mean", "cs_demean", "cs_zscore",
-              "cs_count", "cs_top", "cs_bottom", "cs_sum", "ev"}
+              "cs_count", "cs_top", "cs_bottom", "cs_sum", "cs_quantile", "cs_std", "cs_winsorize", "cs_bucket",
+              "cs_reg", "ev", "barrier", "trade"}
 _PUBLIC = {"lag": "lag", "rsum": "rolling_sum", "rmean": "rolling_mean", "rvar": "rolling_var", "rstd": "rolling_std",
            "rmin": "rolling_min", "rmax": "rolling_max", "ema": "ema", "cumsum": "cumsum", "cummax": "cummax",
            "cummin": "cummin", "expmean": "expanding_mean", "expstd": "expanding_std", "ffill": "ffill",
@@ -757,6 +770,32 @@ def _level_coef(e: Expr):
     return None
 
 
+def _infer_label(e: Expr) -> None:
+    """Set ``e``'s label fields (design 0030, D1 and §3.1): the taint spreads through every op, with the largest
+    horizon of the inputs; ``lead`` adds to it, and only ``lag`` takes away from it. The diagnostics are in
+    ``weir.labels``."""
+    e.horizon, e.pinned, e.leads = 0, None, False
+    for a in e.args:
+        if a.leads:
+            e.leads = True
+            e.horizon = max(e.horizon, a.horizon)
+            if a.pinned is not None and e.pinned != "cs":
+                e.pinned = a.pinned
+    op = e.op
+    if op == "lead":
+        e.horizon, e.leads = e.horizon + int(e.params[0]), True
+    elif op == "barrier":  # `weir.labels.triple_barrier`, which has no form that runs live
+        e.horizon, e.pinned, e.leads = e.params[0].horizon, "barrier", True
+    elif e.horizon:
+        if op == "lag" and e.pinned is None and not e.in_step:
+            e.horizon = max(0, e.horizon - int(e.params[0]))
+        elif op in CS_OPS:
+            e.pinned = "cs"
+        if e.gate is not None or op == "tf":
+            from . import labels
+            labels.refuse_timeframe(e)
+
+
 def _mark_raw(e: Expr, name: str) -> None:
     """Mark a futures program's raw input ``e`` (design 0038, §3.5): a level of coefficient 1."""
     e.level, e.coef = name, {(): 1.0}
@@ -811,6 +850,10 @@ def _on_clock(on, loc):
         return on._clock
     if getattr(on, "_is_events", False):  # an event input (design 0023): once per event
         return on._clock
+    if isinstance(on, Expr) and on.horizon:  # design 0030, D3
+        from . import labels
+        labels.refuse(on, "`on=`", loc)
+        return None
     report(Diagnostic("W0211", f"`on=` must be a timeframe, an event input or \"bar\", found `{on!r}`", loc, "on=",
                       ['e.g. `day = timeframe("1D", bar="15min")`, then `rolling_mean(x, 20, on=day)`, '
                        'or `on="bar"` for the base rows']))
@@ -851,8 +894,18 @@ def _unary_bool_not(x: Expr, loc) -> Expr:
     return x if x.ty.is_error else Expr("not", (x,), (), Bool, loc)
 
 
-def _category_misuse(loc, what: str, label: str = "this is a category") -> Diagnostic:
-    """W0209: a `Category` (group codes such as a sector) used as a number."""
+def _bucket_misuse(loc, message: str, label: str, k: int) -> Diagnostic:
+    """W0228: a bucket of `cs_bucket` used as anything but a label from 1 to k (design 0024, D4)."""
+    return Diagnostic("W0228", message, loc, label,
+                      [f"a bucket is a label from 1 (the lowest) to {k} (the highest): compare it, `bucket == {k}`, or "
+                       "pass it as `by=`; pandas' `qcut(labels=False)` counts from 0",
+                       "a bucket is a label: use `cs_rank(x, pct=True)` for a number"])
+
+
+def _category_misuse(loc, what: str, label: str = "this is a category", ty: Type | None = None) -> Diagnostic:
+    """W0209: a `Category` (group codes such as a sector) used as a number; W0228 when ``ty`` is a bucket's."""
+    if ty is not None and ty.ordinal is not None:
+        return _bucket_misuse(loc, f"cannot use a bucket {what}", "this is a bucket, not a number", ty.ordinal)
     return Diagnostic("W0209", f"cannot use a `Category` {what}", loc, label,
                       ["a Category holds group codes (a sector, a country): it can only be compared with `==` / `!=` "
                        "and passed as `by=` to a `cs_*` operator",
@@ -947,6 +1000,11 @@ def _literal_type(other: Type, value, adopts: bool, loc, op=None) -> Type:
     """The unit a bare number takes next to a series of unit ``other``."""
     if not adopts or not _is_number(value):
         return Ratio
+    if other.is_point:  # design 0020, §4.6: 0 is a fixed level too, on a price known up to an offset
+        if math.isnan(value) or math.isinf(value):
+            return other
+        _report_once(_adj_level(other, value, op, loc))
+        return ERROR
     if other.adjusted and not _scale_free(value):  # design 0020, D3
         _report_once(_adj_level(other, value, op, loc))  # one call (`ta.stdev`) may compare twice
         return ERROR
@@ -968,6 +1026,15 @@ def _adj_level(ty: Type, value, op, loc) -> Diagnostic:
     """W0214: an adjusted quantity next to a fixed number (design 0020, D3, §5)."""
     verb = _ADJ_VERB.get(op, "combined with")
     lit = repr(value) if not isinstance(value, float) or not value.is_integer() or ty.vendor else str(int(value))
+    if ty.is_point:
+        head, why = (("lookahead bias: ", "its offset is the sum of later rolls' gaps") if ty.vendor else
+                     ("", "its offset depends on where the data starts"))
+        return Diagnostic("W0214", f"{head}`{ty.name}` {verb} the fixed level `{lit}`: a back-adjusted level is not a "
+                          "price that traded", loc, why,
+                          ["take a difference first, which has no offset: `p - lag(p, 1) > 5`" if ty.vendor else
+                           f"compare the price that traded: `close {_SYMBOL.get(op, '>')} {lit}`, or `as_traded(p)`",
+                           "or compare two back-adjusted values: `p > ema(p, 50)`; only NaN and ±inf mean the same at "
+                           "every offset"])
     if ty.vendor:
         return Diagnostic("W0214", f"lookahead bias: `{ty.name}` {verb} the fixed level `{lit}`: its scale depends on "
                           "later splits", loc, "on that day the stock never traded at this adjusted price",
@@ -993,6 +1060,10 @@ def _adj_clash(a: Type, b: Type, op, loc) -> bool:
         why = f"the `{raw.name}` traded, the other side is adjusted"
         hint = ("compare like with like: both raw (`close`), both adjusted (`adjusted(close)`), or the adjusted side "
                 "in the shares trading on that row (`as_traded(x)`)")
+        if a.is_point or b.is_point:
+            hint = ("compare like with like: both raw (`close`), or both back-adjusted"
+                    + ("" if a.vendor or b.vendor else " (`adjusted(close, method=\"difference\")`), or the back-adjusted "
+                       "side in the contract trading on that row (`as_traded(x)`)"))
     vendor = a.vendor or b.vendor
     head = "lookahead bias: " if vendor else ""
     what = "compare" if op in _COMPARE else "choose between" if op == "where" else f"use `{sym}` on"
@@ -1033,6 +1104,66 @@ def _time_binary(op: str, a: Expr, b: Expr, loc) -> Expr:
                       f"left is {ta.name}, right is {tb.name}",
                       hints.get(op, ["timestamps can only be subtracted, shifted by a duration and compared; "
                                      "use calendar fields such as `hour(t, tz)` for arithmetic"])))
+    return _poison(loc)
+
+
+# design 0020, §4.6: the functions that may take a back-adjusted price, a price up to an offset. Weights that sum to 1
+# keep the offset, so these are back-adjusted prices too; a spread, a rank or a count drops it.
+_POINT_KEEPS = {"lag", "diff", "ffill", "valuewhen", "ema", "rolling_mean", "expanding_mean", "rolling_min",
+                "rolling_max", "highest", "lowest", "cummax", "cummin", "rolling_median", "rolling_quantile",
+                "rolling_weighted", "rolling_regression", "crossover", "crossunder", "as_float", "first", "last", "max",
+                "min"}
+_POINT_DROPS = {"isnan", "rolling_std", "rolling_var", "expanding_std", "rolling_meandev", "rolling_rank", "rolling_cov",
+                "rolling_corr", "rolling_skew", "rolling_kurt", "bars_since_highest", "bars_since_lowest", "count"}
+# these say why themselves (W0214, W0215, W0216)
+_POINT_REPORTS = {"adjusted", "as_traded", "retick", *("cs_rank", "cs_zscore", "cs_demean", "cs_mean", "cs_sum", "cs_std",
+                                                       "cs_top", "cs_bottom", "cs_count")}
+
+
+def _spread(ty: Type) -> Type:
+    """The unit of a difference or a spread of values of type ``ty``: a back-adjusted price's offset cancels."""
+    return Price if ty.is_point else ty
+
+
+def _point_misuse(what: str, ty: Type, loc) -> Diagnostic:
+    """W0214: a back-adjusted price where its unknown offset doesn't cancel (design 0020, §4.6)."""
+    return Diagnostic("W0214", f"{what} depends on the unknown offset of a `{ty.name}`", loc, f"this is {ty.name}",
+                      ["a ratio, a logarithm or a multiple of it changes with where the data starts (or, on a vendor's "
+                       "series, with later rolls), and it can be negative; its differences don't change",
+                       "take a difference first (`p - lag(p, 1)`, `ema(p, 20) - p` are prices), or adjust by ratio for "
+                       "returns: `adjusted(close)`"])
+
+
+def _point_binary(op: str, a: Expr, b: Expr, loc) -> Expr:
+    """Back-adjusted prices subtract to prices, shift by prices, and compare; nothing else (design 0020, §4.6), as
+    ``_time_binary`` does for instants."""
+    ta, tb = a.ty, b.ty
+    if ta.is_point and tb == ta:
+        if op == "sub":
+            return Expr("sub", (a, b), (), Price, loc)
+        if op in _COMPARE or op in ("min2", "max2"):
+            return Expr(op, (a, b), (), Bool if op in _COMPARE else ta, loc)
+    if op == "sub" and ta.is_point and tb == Price:
+        return Expr("sub", (a, b), (), ta, loc)
+    if op == "add" and {ta.kind, tb.kind} == {"point", "num"} and Price in (ta, tb):
+        return Expr("add", (a, b), (), ta if ta.is_point else tb, loc)
+    sym = _SYMBOL.get(op, op)
+    if ta.is_point and tb == ta:
+        hints = {"add": ["two back-adjusted prices have two offsets: a midpoint is `low + (high - low) / 2`"],
+                 "div": ["a ratio of back-adjusted prices is not causal: divide a difference by a raw price, "
+                         "`(p - lag(p, 1)) / lag(close, 1)`, or adjust by ratio, `adjusted(close)`"]}
+        report(Diagnostic("W0214", f"cannot use `{sym}` on `{ta.name}` and `{tb.name}`: the result depends on the "
+                          "unknown offset", loc, f"both are {ta.name}",
+                          hints.get(op, ["they can only be subtracted, shifted by a price and compared"])))
+        return _poison(loc)
+    if (op in _COMPARE or op in _SAME_UNIT) and _adj_clash(ta, tb, op, loc):
+        return _poison(loc)
+    if ta.is_point and tb.is_point and _adj_clash(ta, tb, op, loc):
+        return _poison(loc)
+    report(Diagnostic("W0214", f"cannot use `{sym}` on `{ta.name}` and `{tb.name}`: the result depends on the unknown "
+                      "offset", loc, f"left is {ta.name}, right is {tb.name}",
+                      ["a back-adjusted price can only be subtracted from another, shifted by a price and compared with "
+                       "another; take a difference first, e.g. `p - lag(p, 1)`"]))
     return _poison(loc)
 
 
@@ -1131,6 +1262,11 @@ def retick(x, tick, rounding=None) -> Expr:
 def _category_binary(op: str, a, b, loc) -> Expr:
     """`==` / `!=` between categories, or a category and a whole-number code; anything else is W0209."""
     sym = _SYMBOL.get(op, op)
+    ordinal = next((v.ty.ordinal for v in (a, b) if isinstance(v, Expr) and v.ty.ordinal is not None), None)
+    if ordinal is not None:
+        out = _bucket_binary(op, a, b, ordinal, loc)
+        if out is not None:
+            return out
     if op not in ("eq", "ne"):
         report(_category_misuse(loc, f"with `{sym}`", "a category is a group code, not a number"))
         return _poison(loc)
@@ -1155,6 +1291,31 @@ def _category_binary(op: str, a, b, loc) -> Expr:
     return Expr(op, tuple(sides), (), Bool, loc)
 
 
+def _bucket_binary(op: str, a, b, k: int, loc) -> Expr | None:
+    """A bucket with a constant, or in arithmetic or an ordering (design 0024, §3.3): W0228 unless it is compared
+    with a whole constant from 1 to k. None for ``==`` / ``!=`` between two series, a `Category`'s own rule."""
+    sym = _SYMBOL.get(op, op)
+    for v in (a, b):
+        if isinstance(v, Expr) and v.ty.is_error:
+            return _poison(loc)
+    if op not in _COMPARE:
+        report(_bucket_misuse(loc, f"cannot use a bucket with `{sym}`", "arithmetic on a label", k))
+        return _poison(loc)
+    other = b if isinstance(a, Expr) else a
+    if isinstance(other, Expr):
+        if op in ("eq", "ne"):
+            return None
+        report(_bucket_misuse(loc, f"a bucket can only be ordered (`{sym}`) against a whole number, not a series",
+                              "ordered against a series", k))
+        return _poison(loc)
+    if not _is_number(other) or not (1 <= other <= k and float(other).is_integer()):
+        report(_bucket_misuse(loc, f"a bucket of {k} is a whole number from 1 to {k}, never `{other!r}`",
+                              f"compared with {other!r}", k))
+        return _poison(loc)
+    sides = [v if isinstance(v, Expr) else Expr("const", (), (float(v),), Category, loc) for v in (a, b)]
+    return Expr(op, tuple(sides), (), Bool, loc)
+
+
 def _binary(op: str, a, b, loc) -> Expr:
     if (isinstance(a, Expr) and a.ty.is_category) or (isinstance(b, Expr) and b.ty.is_category):
         return _category_binary(op, a, b, loc)
@@ -1176,6 +1337,8 @@ def _binary(op: str, a, b, loc) -> Expr:
                           f"{side} side is a condition (bool)",
                           ["use `where(cond, a, b)` to pick values, or `where(cond, 1.0, 0.0)` for a 0/1 series"]))
         return _poison(loc)
+    if a.ty.is_point or b.ty.is_point:
+        return _point_binary(op, _as_float(a, loc), _as_float(b, loc), loc)
     if a.ty.tick is not None or b.ty.tick is not None:
         a, b, tick_op = _tick_operands(op, a, b, multiplier, loc)
         if tick_op is not None:
@@ -1243,9 +1406,12 @@ def _logic(op: str, a, b, loc) -> Expr:
     return Expr(op, (a, b), (), Bool, loc)
 
 
+_POINT_OP = {"neg": "-", "pow": "**"}
+
+
 def _need_series(x, fname, loc, allow_time=False) -> Expr | None:
     if isinstance(x, Expr) and x.ty.is_category:
-        report(_category_misuse(loc, f"in `{fname}`"))
+        report(_category_misuse(loc, f"in `{fname}`", ty=x.ty))
         return None
     if isinstance(x, Expr):
         if x.ty.is_time and not allow_time:
@@ -1253,6 +1419,12 @@ def _need_series(x, fname, loc, allow_time=False) -> Expr | None:
                               ["use the elapsed time `t - lag(t, 1)` (a duration), or a calendar field "
                                "such as `hour(t, tz)`"]))
             return None
+        if x.ty.is_point and not allow_time:
+            # a timeframe's accessor may be `so_far.max`; `weir.ta` is built from these functions, which each check
+            name = fname.rsplit(".", 1)[-1]
+            if not fname.startswith("ta.") and name not in _POINT_KEEPS | _POINT_DROPS | _POINT_REPORTS:
+                report(_point_misuse(f"`{_POINT_OP.get(fname, fname)}`", x.ty, loc))
+                return None
         return None if x.ty.is_error else x
     if _is_number(x):
         return _const(x, Ratio, loc)
@@ -1459,6 +1631,10 @@ def _lag(x, k, loc, fname) -> Expr:
     return Expr("lag", (x,), (k,), x.ty, loc)
 
 
+def _rolling_type(op, ty: Type) -> Type:
+    return _spread(ty).pow(2) if op == "rvar" else _spread(ty) if op == "rstd" else ty
+
+
 def _rolling(op, x, n, loc, t=None, fname=None) -> Expr:
     fname = fname or {"rsum": "rolling_sum", "rmean": "rolling_mean", "rvar": "rolling_var", "rstd": "rolling_std",
                       "rmin": "rolling_min", "rmax": "rolling_max"}[op]
@@ -1474,7 +1650,7 @@ def _rolling(op, x, n, loc, t=None, fname=None) -> Expr:
             return _poison(loc)
         if op not in ("rmin", "rmax"):
             x = _as_float(x)
-        return Expr("t" + op, (x, ts), (w,), x.ty.pow(2) if op == "rvar" else x.ty, loc)
+        return Expr("t" + op, (x, ts), (w,), _rolling_type(op, x.ty), loc)
     if t is not None:
         report(Diagnostic("W0207", f"`t=` only applies to time windows, but this `{fname}` counts ticks", loc,
                           "`t=` given", [f"write a duration for a time window, e.g. `{fname}(x, \"5min\", t=t)`, "
@@ -1492,8 +1668,7 @@ def _rolling(op, x, n, loc, t=None, fname=None) -> Expr:
             op = "irsum"
         elif op not in ("rmin", "rmax"):
             x = _as_float(x)
-    ty = x.ty.pow(2) if op == "rvar" else x.ty
-    return Expr(op, (x,), (n,), ty, loc)
+    return Expr(op, (x,), (n,), _rolling_type(op, x.ty), loc)
 
 
 def _where(cond, a, b, loc) -> Expr:
@@ -1510,7 +1685,8 @@ def _where(cond, a, b, loc) -> Expr:
                           f"condition is {cond.ty.name}", ["compare first, e.g. `where(x > 0, a, b)`"]))
         return _poison(loc)
     if any(isinstance(v, Expr) and v.ty.is_category for v in (a, b)):
-        report(_category_misuse(loc, "as a branch of `where`"))
+        ty = next(v.ty for v in (a, b) if isinstance(v, Expr) and v.ty.is_category)
+        report(_category_misuse(loc, "as a branch of `where`", ty=ty))
         return _poison(loc)
     a, b = _lift_pair(a, b, loc, literal_adopts_unit=True, op="where")
     if a is None or b is None or a.ty.is_error or b.ty.is_error:
@@ -1540,9 +1716,18 @@ def lag(x, k: int = 1) -> Expr:
 
 
 def lead(x, k: int = 1) -> Expr:
-    """Always an error: a lead is lookahead by definition."""
+    """Value of ``x`` from ``k`` ticks ahead: lookahead by definition, so an error (W0101) in every signal, strategy
+    and portfolio.
+
+    Only a training set (``@weir.training_set``, design 0030) may look ahead, for its labels: there ``lead(x, k)``,
+    with ``k`` a positive whole number, is a label known ``k`` rows later, which no feature can read (W0108)."""
     loc = caller_loc()
-    report(_lookahead(x, loc, int(k) if isinstance(k, numbers.Integral) else 1))
+    if _TRAINING and _TRAINING[-1] is not None:
+        from . import labels
+        return labels.lead_label(x, k, loc)
+    diag = _lookahead(x, loc, int(k) if isinstance(k, numbers.Integral) else 1)
+    diag.help.append("to train on future values, make them labels in a `@weir.training_set`")
+    report(diag)
     return _poison(loc)
 
 
@@ -1819,7 +2004,7 @@ def _stateful_unary(op, fname, x, loc, out=None) -> Expr:
             op = "icumsum"
         elif op in ("expmean", "expstd"):
             x = _as_float(x)
-    return Expr(op, (x,), (), out if out is not None else x.ty, loc)
+    return Expr(op, (x,), (), out if out is not None else _spread(x.ty) if op == "expstd" else x.ty, loc)
 
 
 @_takes_on
@@ -1935,6 +2120,8 @@ def vwap(price, volume) -> Expr:
 
     A bar where either is NaN counts for nothing. The result is NaN on it, and carries on past it."""
     loc = caller_loc()
+    if isinstance(price, Expr) and price.ty.is_point:
+        return _point_vwap("vwap", price, volume, lambda x: Expr("cumsum", (x,), (), x.ty, loc), loc)
     paid = _binary("mul", price, volume, loc)
     return _binary("div", _stateful_unary("cumsum", "vwap", paid, loc),
                    _stateful_unary("cumsum", "vwap", _priced_volume(price, volume, loc), loc), loc)
@@ -1948,10 +2135,30 @@ def rolling_vwap(price, volume, n, t=None) -> Expr:
     where either is NaN counts for nothing, and on such a bar the result is the average of the window's other bars
     (NaN if none has both)."""
     loc = caller_loc()
+    if isinstance(price, Expr) and price.ty.is_point:
+        return _point_vwap("rolling_vwap", price, volume, lambda x: _rolling("rsum", x, n, loc, t), loc, not _is_duration(n))
     paid = _binary("mul", price, volume, loc)
     if _is_duration(n):
         volume = _priced_volume(price, volume, loc)
     return _binary("div", _rolling("rsum", paid, n, loc, t), _rolling("rsum", volume, n, loc, t), loc)
+
+
+def _point_vwap(fname, p, volume, total, loc, per_row=False) -> Expr:
+    """A volume-weighted average of a back-adjusted price: weights that sum to 1, so the average carries the same
+    offset (design 0020, §4.6). The sums ``total`` makes are never seen on their own. ``per_row``: over a count of
+    rows, which is NaN while a price is missing; any other leaves out the volume of a bar without a price."""
+    v = _need_series(volume, fname, loc)
+    if v is None:
+        return _poison(loc)
+    if not v.ty.is_num:
+        report(Diagnostic("W0302", f"`{fname}` needs a numeric volume, found {v.ty.name}", loc, v.ty.name, []))
+        return _poison(loc)
+    v = _as_float(v, loc)
+    top = total(Expr("mul", (p, v), (), Price * v.ty, loc))
+    bottom = total(v if per_row else _where(Expr("isnan", (p,), (), Bool, loc), float("nan"), v, loc))  # _priced_volume
+    if top.ty.is_error or bottom.ty.is_error:
+        return _poison(loc)
+    return Expr("div", (top, bottom), (), p.ty, loc)
 
 
 # ---------------------------------------------------------------------------
@@ -2018,13 +2225,15 @@ def _flag(value, fname, what, loc) -> bool | None:
 
 def _quantile_q(q, fname, loc) -> float | None:
     if isinstance(q, Expr):
+        op = "cs_quantile" if fname.startswith("cs_") else "rolling_quantile"
         report(Diagnostic("W0301", f"`q` of `{fname}` must be a constant, not a series", loc, "series q",
                           ["the quantile is fixed at compile time; for several quantiles, write one "
-                           "`rolling_quantile` each"]))
+                           f"`{op}` each"]))
         return None
     if not _is_number(q) or not 0.0 <= float(q) <= 1.0:
         report(Diagnostic("W0301", f"`q` of `{fname}` must be a number from 0 to 1, found `{q!r}`", loc, f"q = {q!r}",
-                          ["e.g. `rolling_quantile(x, 50, 0.9)` for the 90th percentile"]))
+                          [f"e.g. `{'cs_quantile(x, 0.9)' if fname.startswith('cs_') else 'rolling_quantile(x, 50, 0.9)'}` "
+                           "for the 90th percentile"]))
         return None
     return float(q)
 
@@ -2103,12 +2312,12 @@ def rolling_rank(x, n, method="average", ascending=True, pct=False, t=None) -> E
 
 def _co_units(kind, y, x, timed) -> Type:
     if kind == CO_COV:
-        return x.ty * y.ty
+        return _spread(x.ty) * _spread(y.ty)
     if kind in (CO_CORR, CO_R2):
         return Ratio
     if kind == CO_SLOPE:
-        return y.ty / (x.ty if x is not None else Duration if timed else Ratio)
-    return y.ty
+        return _spread(y.ty) / (x.ty if x is not None else Duration if timed else Ratio)
+    return _spread(y.ty) if kind == CO_RESIDUAL else y.ty
 
 
 def _co_nodes(fname, kinds, y, x, n, loc, t) -> tuple | None:
@@ -2119,6 +2328,11 @@ def _co_nodes(fname, kinds, y, x, n, loc, t) -> tuple | None:
         x = _numeric_input(x, fname, loc)
     win = _window_of(n, fname, loc, t, minimum=2)
     if y is None or (has_x and x is None) or win is None:
+        return None
+    if has_x and x.ty.is_point and fname == "rolling_regression":
+        report(Diagnostic("W0214", f"`x=` of `rolling_regression` is a `{x.ty.name}`: the intercept is the line's value "
+                          "at x = 0, which depends on the unknown offset", loc, f"x is {x.ty.name}",
+                          ["regress on a difference: `x=p - lag(p, 1)`"]))
         return None
     y = _as_float(y, loc)
     x = _as_float(x, loc) if has_x else None
@@ -2230,7 +2444,7 @@ def rolling_meandev(x, n) -> Expr:
     if x is None or n is None:
         return _poison(loc)
     x = _as_float(x, loc)
-    return Expr("rmdev", (x,), (float(n),), x.ty, loc)
+    return Expr("rmdev", (x,), (float(n),), _spread(x.ty), loc)
 
 
 @_takes_on
@@ -2261,7 +2475,18 @@ def rolling_weighted(x, weights) -> Expr:
     if x is None or ws is None:
         return _poison(loc)
     x = _as_float(x, loc)
-    return Expr("rwsum", (x,), (float(len(ws)), *(float(w) for w in ws)), x.ty, loc)
+    ty = x.ty
+    if ty.is_point:  # design 0020, §4.6: the offset stays with weights that sum to 1, and cancels at 0
+        total, size = math.fsum(map(float, ws)), math.fsum(abs(float(w)) for w in ws)
+        if abs(total) <= 1e-9 * size:
+            ty = Price
+        elif not abs(total - 1.0) <= 1e-9 * size:
+            report(Diagnostic("W0214", f"`rolling_weighted` of a `{ty.name}` with weights that sum to {total:g}: the "
+                              "result depends on the unknown offset", loc, f"this is {ty.name}",
+                              ["give weights that sum to 1 (an average, again back-adjusted) or to 0 (a difference, a "
+                               "price)"]))
+            return _poison(loc)
+    return Expr("rwsum", (x,), (float(len(ws)), *(float(w) for w in ws)), ty, loc)
 
 
 # ---------------------------------------------------------------------------
@@ -2778,7 +3003,8 @@ def scan(init, step, *, unit=None, on=None):
                                ["one of Price, Volume, Notional, Ratio, Bool"]))
             return poison()
         ty = u if u is not None else (Bool if isinstance(v, bool) else Ratio)
-        if ty.adjusted and _is_number(v) and not _scale_free(v):  # design 0020: a fixed start for a scaled state
+        if ty.adjusted and _is_number(v) and (not _scale_free(v) or ty.is_point and v == 0):
+            # design 0020: a fixed start for a scaled state (or for one known up to an offset, §4.6)
             report(_adj_level(ty, v, "where", loc))
             return poison()
         if ty.is_category or ty.is_time:
@@ -2811,6 +3037,11 @@ def scan(init, step, *, unit=None, on=None):
         if not isinstance(o, Expr):
             if isinstance(o, bool) and ty.is_bool:
                 o = _const(o, Bool, loc)
+            elif _is_number(o) and ty.is_point and (math.isnan(o) or math.isinf(o)):
+                o = _const(o, ty, loc)
+            elif _is_number(o) and ty.is_point:
+                report(_adj_level(ty, o, "where", loc))
+                return poison()
             elif _is_number(o) and ty.is_num:
                 o = _const(o, ty, loc)  # a bare number takes the state's unit, like `close - 1`
             elif isinstance(o, bool) or _is_number(o):
@@ -2872,11 +3103,21 @@ def scan(init, step, *, unit=None, on=None):
 # ---------------------------------------------------------------------------
 # Every cs node has three args: the value, the group key (`by=`) and the
 # filter (`among=`). An empty `by` or `among` slot is a constant NaN.
-CS_OPS = ("cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum")
+CS_OPS = ("cs_rank", "cs_mean", "cs_demean", "cs_zscore", "cs_count", "cs_top", "cs_bottom", "cs_sum",
+          "cs_quantile", "cs_std", "cs_winsorize", "cs_bucket", "cs_reg")
+# The ops design 0024 added: IR 32.
+CS_0024 = frozenset({"cs_quantile", "cs_std", "cs_winsorize", "cs_bucket", "cs_reg"})
 # Ops that only compare values: on a ticked price they read the tick counts,
 # which order exactly like the prices. The others do arithmetic, so they
 # convert to a plain `Price` first (see design 0004, "Ticked prices").
-_CS_ORDER_ONLY = {"cs_rank", "cs_count", "cs_top", "cs_bottom"}
+_CS_ORDER_ONLY = {"cs_rank", "cs_count", "cs_top", "cs_bottom", "cs_bucket"}
+# Ops whose result is a member's value: a ticked price stays on its grid (design 0024, §3.1 and §3.2; a quantile
+# only with an interpolation that selects).
+_CS_SELECTS = {"cs_winsorize", "cs_quantile"}
+MAX_BUCKETS = 1000
+MAX_EXPOSURES = 16
+# `cs_reg`'s params: (kind, exposure, p, min), args (y, by, among, absorb, x1 .. xp)
+REG_KINDS = ("slope", "intercept", "fitted", "residual", "r2", "status")
 
 
 def _tf_in_step(outputs, states):
@@ -2913,63 +3154,159 @@ def _cs_in_step(outputs, states):
     return found
 
 
-def _cs(op: str, x, by, among, params: tuple, loc) -> Expr:
-    fname = op
+class CsCheck(NamedTuple):
+    """What a backtest reads to count the groups an op couldn't serve (design 0024, D9 and D11): the op's
+    ``result`` (the check counts only if an output reads it), the public name, the kind of check, the node of the
+    group's member count and, for each kind, its bound: ``CHECK_SHORT``, the ``min_count``; ``CHECK_CLIP``, the
+    ``min_count`` of a ``cs_winsorize`` and its non-zero tails; ``CHECK_FIT``, a regression's least number of members,
+    its exposures and whether it absorbs groups, with its ``status`` node: 1 for a fit, 0 for collinear exposures
+    (W0922), NaN for a group below its floor. ``CHECK_NAME`` counts nothing: it only says which function was called
+    (W0938)."""
+    result: Expr
+    name: str
+    kind: int
+    count: Expr | None = None
+    bound: tuple = ()
+    status: Expr | None = None
+
+
+CHECK_SHORT, CHECK_CLIP, CHECK_FIT, CHECK_NAME = 0, 1, 2, 3
+
+
+def _add_check(check: CsCheck) -> None:
+    if _CS_CHECKS:
+        _CS_CHECKS[-1].append(check)
+
+
+def _cs_group_key(fname: str, by, loc, what: str = "by"):
+    """``by=`` (or ``absorb=``) as a `Category` series; None after reporting why it isn't one."""
+    if isinstance(by, Expr) and by.ty.is_error:
+        return None
+    if not isinstance(by, Expr) or not by.ty.is_category:
+        got = by.ty.name if isinstance(by, Expr) else type(by).__name__
+        report(Diagnostic("W0209", f"`{what}=` of `{fname}` must be a `Category` input, found {got}", loc,
+                          f"{what}= is {got}",
+                          ["declare the group key as an input `sector: Category` (integer codes or labels)"]))
+        return None
+    if by.horizon:  # design 0030, D3: a bucket of a label (design 0024) would group rows by their future
+        from . import labels
+        labels.refuse(by, f"`{what}=`", loc)
+        return None
+    return by
+
+
+def _cs_among(fname: str, among, loc):
+    """``(ok, among, nobody)``: the filter as a condition (None when it keeps everyone), and whether it keeps no one."""
+    among = _need_condition(among, fname, loc)
+    if among is None:
+        return False, None, False
+    if among.horizon:  # design 0030, D3: who is compared must be known on the row
+        from . import labels
+        labels.refuse(among, "`among=`", loc)
+        return False, None, False
+    if among.op == "const":
+        # a constant filter: True keeps everyone (no filter), False / NaN keeps no one
+        return True, None, among.params[0] != 1.0
+    return True, among, False
+
+
+def _cs_adjusted(fname: str, x: Expr, loc) -> bool:
+    """W0214 (design 0020, D3) if ``x`` is an adjusted level: each instrument has its own adjustment."""
+    if not x.ty.adjusted:
+        return False
+    report(Diagnostic("W0214", f"`{fname}` of `{x.ty.name}` compares instruments with different adjustments",
+                      loc, f"input is {x.ty.name}",
+                      [f"{fname} a ratio, e.g. `{fname}(adjusted(close) / lag(adjusted(close), 252))`"
+                       if not x.ty.is_point else f"{fname} a ratio of a difference to a price that traded, e.g. "
+                       f"`{fname}((p - lag(p, 20)) / close)`",
+                       "each instrument's adjusted level has its own scale, set by its own splits and "
+                       "dividends"]))
+    return True
+
+
+def _min_count(fname: str, min_count, floor: int, loc) -> int | None:
+    """``min_count=`` as a whole number of at least ``floor``, the op's arithmetic minimum (W0301 otherwise)."""
+    n = _window(min_count, fname, loc, minimum=1, what="`min_count`")
+    if n is not None and n < floor:
+        report(Diagnostic("W0301", f"`min_count` of `{fname}` must be at least {floor}, found {n}", loc,
+                          f"min_count = {n}", [f"with fewer than {floor} members `{fname}` is NaN whatever "
+                                               "`min_count` says; leave it out, or raise it"]))
+        return None
+    return n
+
+
+def _cs(op: str, x, by, among, params: tuple, loc, min_count=None, name: str | None = None) -> Expr:
+    fname = name or op
     x = _need_series(x, fname, loc)
     ok = x is not None
     if ok and x.ty.is_bool and op != "cs_count":
         report(Diagnostic("W0302", f"`{fname}` needs a numeric series, found a condition (bool)", loc, "bool",
                           ["use `where(cond, 1.0, 0.0)` to turn a condition into numbers"]))
         ok = False
-    nan = None
-    if by is not None:
-        if isinstance(by, Expr) and by.ty.is_error:
-            ok = False
-        elif not isinstance(by, Expr) or not by.ty.is_category:
-            what = by.ty.name if isinstance(by, Expr) else type(by).__name__
-            report(Diagnostic("W0209", f"`by=` of `{fname}` must be a `Category` input, found {what}", loc,
-                              f"by= is {what}",
-                              ["declare the group key as an input `sector: Category` (integer codes or labels)"]))
-            ok = False
+    nan = False
+    if by is not None and _cs_group_key(fname, by, loc) is None:
+        ok = False
     if among is not None:
-        among = _need_condition(among, fname, loc)
-        if among is None:
-            ok = False
-        elif among.op == "const":
-            # a constant filter: True keeps everyone (no filter), False / NaN keeps no one
-            if among.params[0] == 1.0:
-                among = None
-            else:
-                nan = True
-    if ok and x.ty.adjusted:  # design 0020, D3: each instrument has its own adjustment
-        report(Diagnostic("W0214", f"`{fname}` of `{x.ty.name}` compares instruments with different adjustments",
-                          loc, f"input is {x.ty.name}",
-                          [f"{fname} a ratio, e.g. `{fname}(adjusted(close) / lag(adjusted(close), 252))`",
-                           "each instrument's adjusted level has its own scale, set by its own splits and "
-                           "dividends"]))
+        known, among, nan = _cs_among(fname, among, loc)
+        ok = ok and known
+    if min_count is not None:
+        min_count = _min_count(fname, min_count, 2 if op in ("cs_zscore", "cs_std") else 1, loc)
+        ok = ok and min_count is not None
+    if ok and _cs_adjusted(fname, x, loc):
         ok = False
     if not ok:
         return _poison(loc)
-    if op in _CS_ORDER_ONLY:
+    raw = x
+    if op == "cs_bucket":
+        ty = Type("category", ordinal=int(params[0]))
+    elif op in _CS_ORDER_ONLY:
         ty = Bool if op in ("cs_top", "cs_bottom") else Ratio
+    elif op in _CS_SELECTS and (op != "cs_quantile" or INTERPOLATIONS[int(params[1])] in _SELECTING):
+        ty = x.ty
     else:
         x = _as_float(x, loc)
         ty = Ratio if op == "cs_zscore" else x.ty
     if nan:
         return Expr("const", (), (float("nan"),), ty, loc)
-    empty_by = Expr("const", (), (float("nan"),), Category, loc)
-    empty_among = Expr("const", (), (float("nan"),), Bool, loc)
-    return Expr(op, (x, by if by is not None else empty_by, among if among is not None else empty_among),
-                params, ty, loc)
+    slots = _cs_slots(by, among, loc)
+    out = Expr(op, (x, *slots), params, ty, loc)
+    _add_check(CsCheck(out, fname, CHECK_NAME))
+    short = min_count is not None and min_count > 1  # a group always has a member
+    clips = tuple(t for t in params if t > 0.0) if op == "cs_winsorize" else ()
+    if not (short or clips):
+        return out
+    # `raw`: the count reads what the op was given, so it is one node with a `cs_count(x)` written beside it
+    count = Expr("cs_count", (raw, *slots), (), Ratio, loc)
+    if short:
+        out = _at_least(count, min_count, out, loc)
+        _add_check(CsCheck(out, fname, CHECK_SHORT, count, (min_count,)))
+    if clips:
+        _add_check(CsCheck(out, fname, CHECK_CLIP, count, (min_count or 1, *clips)))
+    return out
 
 
-def cs_rank(x, *, by=None, among=None, pct: bool = False) -> Expr:
+def _cs_slots(by, among, loc) -> tuple:
+    """The ``by`` and ``among`` args of a cs node: an empty slot is a constant NaN."""
+    return (by if by is not None else Expr("const", (), (float("nan"),), Category, loc),
+            among if among is not None else Expr("const", (), (float("nan"),), Bool, loc))
+
+
+def _at_least(count: Expr, n: int, out: Expr, loc) -> Expr:
+    """``where(count >= n, out, NAN)`` (design 0024, D2): what ``min_count=`` compiles to."""
+    enough = Expr("ge", (count, Expr("const", (), (float(n),), Ratio, loc)), (), Bool, loc)
+    return Expr("where", (enough, out, Expr("const", (), (float("nan"),), out.ty, loc)), (), out.ty, loc)
+
+
+def cs_rank(x, *, by=None, among=None, pct: bool = False, min_count=None) -> Expr:
     """Rank of each instrument's ``x`` among the instruments at the same timestamp
     (1 = smallest), ties averaged like pandas ``rank(method="average")``.
     ``pct=True`` gives ``rank / count``. A ratio.
 
     * ``by=`` (a ``Category`` input such as a sector) ranks within each group.
     * ``among=`` (a condition) keeps only the instruments where it is true.
+    * ``min_count=n``, on every ``cs_*`` function, gives NaN in a group with
+      fewer than ``n`` instruments (a sector with one instrument has
+      ``pct=True`` rank 1.0 without it). A backtest counts them (W0921).
 
     Instruments with NaN ``x``, a NaN group, or ``among`` false or NaN are left
     out of the cross-section and get NaN."""
@@ -2977,59 +3314,403 @@ def cs_rank(x, *, by=None, among=None, pct: bool = False) -> Expr:
     if not isinstance(pct, bool):
         report(Diagnostic("W0301", f"`pct=` of `cs_rank` must be True or False, found `{pct!r}`", loc, "pct=", []))
         return _poison(loc)
-    return _cs("cs_rank", x, by, among, (1.0 if pct else 0.0,), loc)
+    return _cs("cs_rank", x, by, among, (1.0 if pct else 0.0,), loc, min_count)
 
 
-def cs_mean(x, *, by=None, among=None) -> Expr:
+def cs_mean(x, *, by=None, among=None, min_count=None) -> Expr:
     """Mean of ``x`` over the instruments at the same timestamp (per group with
     ``by=``), summed in lane order with compensation. Keeps the unit; a ticked
     price becomes a plain ``Price`` (a mean of ticks is usually off the grid)."""
-    return _cs("cs_mean", x, by, among, (), caller_loc())
+    return _cs("cs_mean", x, by, among, (), caller_loc(), min_count)
 
 
-def cs_demean(x, *, by=None, among=None) -> Expr:
+def cs_demean(x, *, by=None, among=None, min_count=None) -> Expr:
     """``x - cs_mean(x)`` with the same ``by=`` and ``among=``. Keeps the unit (a plain ``Price`` for a ticked one)."""
-    return _cs("cs_demean", x, by, among, (), caller_loc())
+    return _cs("cs_demean", x, by, among, (), caller_loc(), min_count)
 
 
-def cs_zscore(x, *, by=None, among=None) -> Expr:
+def cs_zscore(x, *, by=None, among=None, min_count=None) -> Expr:
     """``(x - cs_mean(x)) / std`` across instruments, with the sample std
     (``ddof=1``, like pandas). Fewer than 2 instruments or zero spread gives
     NaN. A ratio."""
-    return _cs("cs_zscore", x, by, among, (1.0,), caller_loc())
+    return _cs("cs_zscore", x, by, among, (1.0,), caller_loc(), min_count)
 
 
-def cs_count(x, *, by=None, among=None) -> Expr:
+def cs_count(x, *, by=None, among=None, min_count=None) -> Expr:
     """How many instruments are in the cross-section (per group with ``by=``):
     present, with non-NaN ``x``, and passing ``among=``. A ratio."""
-    return _cs("cs_count", x, by, among, (), caller_loc())
+    return _cs("cs_count", x, by, among, (), caller_loc(), min_count)
 
 
-def cs_sum(x, *, by=None, among=None) -> Expr:
+def cs_sum(x, *, by=None, among=None, min_count=None) -> Expr:
     """Sum of ``x`` over the instruments at the same timestamp (per group with
     ``by=``), in lane order with compensation. Keeps the unit (a plain
     ``Price`` for a ticked one); NaN for an empty cross-section."""
-    return _cs("cs_sum", x, by, among, (), caller_loc())
+    return _cs("cs_sum", x, by, among, (), caller_loc(), min_count)
 
 
-def _cs_select(op, x, n, by, among, loc) -> Expr:
+def _cs_select(op, x, n, by, among, loc, min_count) -> Expr:
     n = _window(n, op, loc, minimum=1, what="count `n`")
     if n is None:
         return _poison(loc)
-    return _cs(op, x, by, among, (float(n),), loc)
+    return _cs(op, x, by, among, (float(n),), loc, min_count)
 
 
-def cs_top(x, n, *, by=None, among=None) -> Expr:
+def cs_top(x, n, *, by=None, among=None, min_count=None) -> Expr:
     """True for the ``n`` instruments with the largest ``x`` at each timestamp
     (per group with ``by=``), false for the rest of the cross-section. Ties are
     broken by lane order (the order instruments first appear), so exactly
     ``min(n, count)`` are selected. NaN outside the cross-section."""
-    return _cs_select("cs_top", x, n, by, among, caller_loc())
+    return _cs_select("cs_top", x, n, by, among, caller_loc(), min_count)
 
 
-def cs_bottom(x, n, *, by=None, among=None) -> Expr:
+def cs_bottom(x, n, *, by=None, among=None, min_count=None) -> Expr:
     """True for the ``n`` instruments with the smallest ``x``; see ``cs_top``."""
-    return _cs_select("cs_bottom", x, n, by, among, caller_loc())
+    return _cs_select("cs_bottom", x, n, by, among, caller_loc(), min_count)
+
+
+# --- design 0024: quantiles, spread, winsorising and buckets across instruments ---------------------------------
+def _cs_quantile(fname, x, q, interpolation, by, among, min_count, loc) -> Expr:
+    q = _quantile_q(q, fname, loc)
+    interp = _choice(interpolation, INTERPOLATIONS, fname, "interpolation", loc)
+    if q is None or interp is None:
+        return _poison(loc)
+    return _cs("cs_quantile", x, by, among, (q, float(interp)), loc, min_count, fname)
+
+
+def cs_quantile(x, q, interpolation="linear", *, by=None, among=None, min_count=None) -> Expr:
+    """The ``q`` quantile (0 to 1) of ``x`` over the instruments at the same
+    timestamp (per group with ``by=``), the same value for each of them, as
+    pandas' ``groupby(...).quantile(q)``.
+
+    ``interpolation`` is ``rolling_quantile``'s: ``"linear"`` (the default),
+    ``"lower"``, ``"higher"``, ``"nearest"``, ``"midpoint"`` or
+    ``"nearest_rank"``. Halfway between two values, ``"nearest"`` takes the one
+    whose position, counted from 0, is even, as pandas' ``Series.quantile``;
+    before pandas 3, its ``groupby`` takes the other. The modes that select a
+    value keep a ticked price's tick; ``"linear"`` and ``"midpoint"`` give a
+    plain ``Price``. ``by=``, ``among=`` and ``min_count=`` are ``cs_rank``'s."""
+    return _cs_quantile("cs_quantile", x, q, interpolation, by, among, min_count, caller_loc())
+
+
+def cs_median(x, *, by=None, among=None, min_count=None) -> Expr:
+    """Median of ``x`` over the instruments at the same timestamp (per group
+    with ``by=``): ``cs_quantile(x, 0.5)``."""
+    return _cs_quantile("cs_median", x, 0.5, "linear", by, among, min_count, caller_loc())
+
+
+def cs_std(x, *, by=None, among=None, min_count=None) -> Expr:
+    """Sample standard deviation of ``x`` (``ddof=1``, like pandas) over the
+    instruments at the same timestamp (per group with ``by=``): the one
+    ``cs_zscore`` divides by. NaN with fewer than 2 instruments, exactly 0 when
+    they are all equal, and NaN with an infinity among them. Keeps the unit (a plain ``Price`` for a ticked one)."""
+    return _cs("cs_std", x, by, among, (1.0,), caller_loc(), min_count)
+
+
+def cs_winsorize(x, q=0.01, *, lower=None, upper=None, by=None, among=None, min_count=None) -> Expr:
+    """``x`` with its extreme values across instruments pulled in: the ``floor(q * n)``
+    lowest of the ``n`` instruments (per group with ``by=``) are raised to the
+    next value up, and as many of the highest lowered to the next one down.
+
+    ``lower=`` and ``upper=`` set the two tails apart. Each tail is a fraction
+    in [0, 0.5), and the two must sum to less than 1; 0 leaves that side alone.
+    The rule is ``scipy.stats.mstats.winsorize``'s, except that a product a
+    rounding error below a whole number counts as that number: ``0.29 * 100``
+    clips 29 values, not 28. Both bounds are values in the group, so an outlier
+    can't move them, and a ticked price stays on its grid.
+
+    With ``q * n < 1`` nothing is clipped (1% of 20 values is less than one
+    value), and the values pass through; a backtest counts those groups
+    (W0921).
+
+    Other rules are compositions:
+
+    * ``clip(x, cs_quantile(x, q), cs_quantile(x, 1 - q))`` is pandas' idiom. Its
+      bounds are interpolated, so one value of 1e6 among 19 normal ones is
+      clipped to 8.1e5 at ``q=0.01``.
+    * ``clip(x, m - 3 * s, m + 3 * s)`` with ``m = cs_mean(x)`` and ``s = cs_std(x)``
+      clips at 3 standard deviations. The outlier widens the band it is measured
+      with: the same value is clipped to 7.2e5.
+    * ``clip(x, med - z * mad, med + z * mad)`` with ``med = cs_median(x)`` and
+      ``mad = cs_median(abs(x - med))`` is the median and its absolute deviation."""
+    loc = caller_loc()
+    tails = []
+    for what, v in (("lower", lower), ("upper", upper)):
+        if v is None:
+            what, v = "q", q
+        if not _is_number(v) or not 0.0 <= float(v) < 0.5:
+            found = "a series" if isinstance(v, Expr) else f"`{v!r}`"
+            if not tails or tails[-1] is not None or what != "q":  # one report for a bad `q`
+                report(Diagnostic("W0301", f"`{what}` of `cs_winsorize` must be a fraction of the instruments, from 0 "
+                                           f"up to 0.5, found {found}", loc, f"{what} = {found}",
+                                  ["a tail is a fraction, not a percentage: `cs_winsorize(x, 0.01)` clips 1% on "
+                                   "each side"]))
+            tails.append(None)
+        else:
+            tails.append(float(v))
+    if None in tails:
+        return _poison(loc)
+    return _cs("cs_winsorize", x, by, among, tuple(tails), loc, min_count)
+
+
+def cs_bucket(x, k=5, *, by=None, among=None, min_count=None) -> Expr:
+    """The quantile bucket of each instrument's ``x`` among the instruments at the
+    same timestamp (per group with ``by=``): 1 for the lowest up to ``k`` for the
+    highest. ``cs_bucket(-x, k)`` numbers them the other way round.
+
+    Bucket ``b`` holds the instruments whose ``cs_rank(x, pct=True)`` is above
+    ``(b - 1) / k`` and at most ``b / k``, so ``cs_bucket(x, 5) == 5`` is
+    ``cs_rank(x, pct=True) > 0.8``. Equal values always share a bucket (pandas'
+    ``qcut`` raises on many of those). Without ties the buckets' sizes differ by
+    at most one, and the top one may be the larger; with ties a bucket can be
+    empty.
+
+    ``min_count=`` is ``k`` unless given: a group with fewer instruments than
+    buckets is NaN, and a backtest counts them (W0921).
+
+    A bucket is a ``Category``, a label: use it as ``by=`` (``cs_bucket(mom, 5,
+    by=cs_bucket(size, 3))`` is a double sort) or compare it with a whole number
+    from 1 to ``k``. Arithmetic on it is W0228."""
+    loc = caller_loc()
+    k = _window(k, "cs_bucket", loc, what="number of buckets `k`")
+    if k is not None and not 2 <= k <= MAX_BUCKETS:
+        report(Diagnostic("W0301", f"`cs_bucket` makes 2 to {MAX_BUCKETS} buckets, found {k}", loc, f"k = {k}",
+                          ["for a finer order use `cs_rank(x, pct=True)`"]))
+        k = None
+    if k is None:
+        return _poison(loc)
+    return _cs("cs_bucket", x, by, among, (float(k),), loc, k if min_count is None else min_count)
+
+
+def _exposure(fname: str, x, loc) -> Expr | None:
+    """One exposure of a regression as a float series (a `Bool` is a 0/1 dummy), None after reporting."""
+    if isinstance(x, Expr) and x.ty.is_category and x.ty.ordinal is None:
+        report(Diagnostic("W0209", f"cannot use a `Category` as an exposure of `{fname}`", loc, "this is a category",
+                          ["for an intercept per group with shared slopes, use `absorb=sector`; for a separate "
+                           "regression in each group, `by=sector`"]))
+        return None
+    x = _need_series(x, fname, loc)
+    if x is None or _cs_adjusted(fname, x, loc):
+        return None
+    return _as_float(x, loc)
+
+
+def _structures(exprs) -> list:
+    """For each of ``exprs``, ``(key, constant)``: two expressions written the same way have equal keys, and
+    ``constant`` says whether the value is known when the signal compiles."""
+    from . import engine_py
+    pure = {*engine_py.UNARY, *engine_py.BINARY, "where", "pow", "t2p", "p2t", "imul"}
+    keys, memo = {}, {}
+    stack = [(e, False) for e in exprs]
+    while stack:
+        e, ready = stack.pop()
+        if id(e) in memo:
+            continue
+        if not ready:
+            stack.append((e, True))
+            stack.extend((a, False) for a in e.args)
+            continue
+        own = id(e) if e.scan is not None else tuple(map(repr, e.params))
+        key = (e.op, own, tuple(memo[id(a)][0] for a in e.args), None if e.gate is None else id(e.gate))
+        const = e.op == "const" or (e.op in pure and all(memo[id(a)][1] for a in e.args))
+        memo[id(e)] = (keys.setdefault(key, len(keys)), const)
+    return [memo[id(e)] for e in exprs]
+
+
+def _collinear(fname: str, y: Expr, xs: list, loc) -> bool:
+    """W0226: exposures collinear by construction, whatever the data (design 0024, D11). True if reported."""
+    (ykey, _), *found = _structures([y, *xs])
+    seen: dict = {}
+    for i, (key, const) in enumerate(found):
+        if const:
+            what, label = f"exposure {i} of `{fname}` is a constant", "a constant exposure"
+            hint = "the regression already has an intercept, which takes up any constant: leave this exposure out"
+        elif key == ykey:
+            what, label = f"exposure {i} of `{fname}` is `y` itself", "y among its own exposures"
+            hint = "regressing a series on itself leaves a residual of 0: leave it out of the exposures"
+        elif key in seen:
+            what, label = f"exposures {seen[key]} and {i} of `{fname}` are the same series", "the same exposure twice"
+            hint = "two equal exposures have no slopes of their own: leave one out"
+        else:
+            seen[key] = i
+            continue
+        report(Diagnostic("W0226", what, loc, label, [hint]))
+        return True
+    return False
+
+
+class CsRegression:
+    """The fit of ``cs_regression``: ``.residual``, ``.fitted``, ``.intercept``,
+    ``.r2``, ``.slope`` with one exposure and ``.slopes`` (in the order given)
+    with several, each a series."""
+
+    __slots__ = ("_name", "_y", "_xs", "_slots", "_least", "_empty", "_absorbs", "_nodes", "_loc")
+
+    def __init__(self, name, y, xs, slots, least, empty, absorbs, loc):
+        self._name, self._y, self._xs, self._slots, self._least = name, y, xs, slots, least
+        self._empty, self._absorbs, self._loc = empty, absorbs, loc
+        self._nodes: dict = {}
+
+    def _node(self, kind: str, i: int = 0) -> Expr:
+        if (kind, i) in self._nodes:
+            return self._nodes[kind, i]
+        loc = self._loc
+        if self._y is None:  # already reported
+            out = _poison(loc)
+        else:
+            y, xs = self._y, self._xs
+            ty = y.ty / xs[i].ty if kind == "slope" else Ratio if kind in ("r2", "status") else y.ty
+            if self._empty:
+                out = Expr("const", (), (float("nan"),), ty, loc)
+            else:
+                params = (float(REG_KINDS.index(kind)), float(i), float(len(xs)), float(self._least))
+                out = Expr("cs_reg", (y, *self._slots, *xs), params, ty, loc)
+                if kind != "status":
+                    _add_check(CsCheck(out, self._name, CHECK_NAME))
+                    _add_check(CsCheck(out, self._name, CHECK_FIT, self._members(),
+                                       (self._least, len(xs), self._absorbs), self._node("status")))
+        self._nodes[kind, i] = out
+        return out
+
+    def _members(self) -> Expr:
+        """The number of members of each group: instruments where ``y`` and every exposure are there."""
+        if "count" not in self._nodes:
+            loc, v = self._loc, self._y
+            by, among, absorb = self._slots
+            for x in (*self._xs, *([absorb] if self._absorbs else [])):
+                v = Expr("where", (Expr("isnan", (x,), (), Bool, loc),
+                                   Expr("const", (), (float("nan"),), self._y.ty, loc), v), (), self._y.ty, loc)
+            self._nodes["count"] = Expr("cs_count", (v, by, among), (), Ratio, loc)
+        return self._nodes["count"]
+
+    @property
+    def residual(self) -> Expr:
+        """``y - fitted``, in the unit of ``y``."""
+        return self._node("residual")
+
+    @property
+    def fitted(self) -> Expr:
+        """The fit's value at each instrument's own exposures, in the unit of ``y``."""
+        return self._node("fitted")
+
+    @property
+    def intercept(self) -> Expr:
+        """The fit's value where every exposure is 0, in the unit of ``y``. W0301 with ``absorb=``, which has one
+        intercept per group."""
+        if self._absorbs:
+            loc = caller_loc()
+            report(Diagnostic("W0301", f"`.intercept` of `{self._name}` with `absorb=` isn't one number", loc,
+                              "one intercept per absorbed group",
+                              ["each `absorb=` group has its own intercept: use `.fitted` or `.residual`, or `by=` "
+                               "for a separate regression in each group"]))
+            return _poison(loc)
+        return self._node("intercept")
+
+    @property
+    def r2(self) -> Expr:
+        """The share of ``y``'s variation the exposures explain, a ratio from 0 to 1; with ``absorb=``, of its
+        variation within the groups."""
+        return self._node("r2")
+
+    @property
+    def slope(self) -> Expr:
+        """``y`` per unit of the one exposure; use ``slopes[i]`` with several."""
+        if self._xs is not None and len(self._xs) != 1:
+            loc = caller_loc()
+            report(Diagnostic("W0301", f"`.slope` of a `{self._name}` on {len(self._xs)} exposures", loc,
+                              "which slope?", ["use `.slopes[i]`, in the order of the exposures"]))
+            return _poison(loc)
+        return self._node("slope")
+
+    @property
+    def slopes(self) -> tuple:
+        """The slope of each exposure, in the order given: ``y`` per unit of that exposure."""
+        return tuple(self._node("slope", i) for i in range(len(self._xs) if self._xs is not None else MAX_EXPOSURES))
+
+    def __repr__(self) -> str:
+        return "<weir CsRegression: residual, fitted, intercept, r2, slope, slopes>"
+
+
+def _cs_fit(fname: str, y, x, by, among, absorb, min_count, loc) -> CsRegression:
+    failed = CsRegression(fname, None, None, None, None, None, absorb is not None, loc)
+    many = isinstance(x, (list, tuple))
+    given = list(x) if many else [x]
+    if not given:
+        report(Diagnostic("W0301", f"`{fname}` needs at least one exposure", loc, "no exposures",
+                          ["to take out the mean alone, use `cs_demean(y)`"]))
+        return failed
+    if len(given) > MAX_EXPOSURES:
+        report(Diagnostic("W0227", f"`{fname}` takes at most {MAX_EXPOSURES} exposures, found {len(given)}", loc,
+                          f"{len(given)} exposures",
+                          ["for an intercept per sector or country, use `absorb=sector` instead of one 0/1 exposure "
+                           "per group"]))
+        return failed
+    y = _numeric_input(y, fname, loc)
+    ok = y is not None and not _cs_adjusted(fname, y, loc)
+    xs = [_exposure(fname, v, loc) for v in given]
+    ok = ok and all(v is not None for v in xs)  # not `in`: a series has no truth value
+    for what, key in (("by", by), ("absorb", absorb)):
+        if key is not None and _cs_group_key(fname, key, loc, what) is None:
+            ok = False
+    empty = False
+    if among is not None:
+        known, among, empty = _cs_among(fname, among, loc)
+        ok = ok and known
+    least = len(xs) + 1
+    if min_count is not None:
+        least = _min_count(fname, min_count, least, loc)
+        ok = ok and least is not None
+    if not ok:
+        return failed
+    if by is not None and absorb is not None:
+        (a, _), (b, _) = _structures([by, absorb])
+        if a == b:
+            report(Diagnostic("W0229", f"`by=` and `absorb=` of `{fname}` are the same groups", loc,
+                              "the same Category twice",
+                              ["`by=` already fits each group on its own, with its own intercept, so `absorb=` does "
+                               "nothing: leave out `absorb=` for slopes of each group's own, or `by=` for shared "
+                               "ones"]))
+            return failed
+    y = _as_float(y, loc)
+    if _collinear(fname, y, xs, loc):
+        return failed
+    slots = (*_cs_slots(by, among, loc), absorb if absorb is not None else
+             Expr("const", (), (float("nan"),), Category, loc))
+    return CsRegression(fname, y, xs, slots, least, empty, absorb is not None, loc)
+
+
+def cs_regression(y, x, *, by=None, among=None, absorb=None, min_count=None) -> CsRegression:
+    """Ordinary least squares of ``y`` on ``x`` across the instruments at the same
+    timestamp, with an intercept. ``x`` is one series or a list of up to 16; a
+    condition counts as 0 or 1.
+
+    Returns a handle: ``.residual``, ``.fitted``, ``.intercept``, ``.r2``, and
+    ``.slope`` for one exposure or ``.slopes[i]`` for several.
+    ``cs_residual(y, x)`` is ``cs_regression(y, x).residual``.
+
+    * ``by=`` (a ``Category``) fits each group on its own.
+    * ``absorb=`` (a ``Category``) gives each group its own intercept and shares
+      the slopes: sector fixed effects. The only instrument of its group has a
+      residual of exactly 0. A sector column that holds today's sectors for all of
+      history is lookahead that Weir can't see.
+    * ``among=`` (a condition) keeps only the instruments where it is true.
+    * ``min_count=`` raises the least number of instruments, which is one more
+      than the exposures (with ``absorb=``, the exposures plus the groups). A
+      smaller group is NaN, and a backtest counts it (W0921).
+
+    An instrument with NaN ``y``, any NaN exposure, or outside ``among=`` is left
+    out of the fit and gets NaN. Exposures that are collinear at a timestamp give
+    NaN there, and a backtest counts them (W0922). An infinite value gives NaN for
+    its whole group."""
+    return _cs_fit("cs_regression", y, x, by, among, absorb, min_count, caller_loc())
+
+
+def cs_residual(y, x, *, by=None, among=None, absorb=None, min_count=None) -> Expr:
+    """What is left of ``y`` after a regression on ``x`` across the instruments at
+    the same timestamp: ``cs_regression(y, x, ...).residual``, in the unit of
+    ``y``. For example, momentum with the market and size taken out, neutral to
+    sectors: ``cs_residual(mom, [beta, size], absorb=sector)``."""
+    return _cs_fit("cs_residual", y, x, by, among, absorb, min_count, caller_loc()).residual
 
 
 # Lookahead along the instrument axis (survivorship): W0107.
@@ -3079,8 +3760,13 @@ def adjusted_misplaced(what: str, ty: Type, loc, why: str | None = None) -> Diag
         hints = ["`as_traded(x)` turns it back into a price in the shares trading on that bar",
                  "or use a ratio, which has no scale: `adjusted(close) / lag(adjusted(close), 1)`, or "
                  "`from_entry(-0.02)` for an order level"]
+    if ty.is_point:
+        hints = (["load the contracts' raw prices and a table of their rolls: Weir then derives the adjustment "
+                  "(`adjusted(close, method=\"difference\")`), and the broker trades what traded"] if ty.vendor else
+                 ["`as_traded(x)` turns it back into a price of the contract trading on that bar",
+                  "or use a difference, which has no offset: `p - lag(p, 1)` is a price"])
     noun = "volume" if ty.unadjusted() == Volume else "price"
-    return Diagnostic("W0215", f"{what} is an `{ty.name}`, but it needs a {noun} that traded", loc,
+    return Diagnostic("W0215", f"{what} is {'a' if ty.is_point else 'an'} `{ty.name}`, but it needs a {noun} that traded", loc,
                       why or "adjusted", hints)
 
 
@@ -3147,7 +3833,20 @@ def _adjust_ctx(fname, loc):
     return ctx
 
 
-def adjusted(x, dividends: bool = False) -> Expr:
+def _one_method(ctx, method, loc) -> bool:
+    """A program adjusts its rolls one way, by ratio or by difference: its actions table holds one kind of roll
+    (design 0020, phase 5). False after a W0216."""
+    if ctx.setdefault("method", method) == method:
+        return True
+    if ctx.setdefault("mixed", loc) is not loc:
+        return False  # reported once per program
+    _adj_misuse("a program adjusts by ratio or by difference, not both", loc, f"method=\"{method}\"",
+                ["its `actions` table gives each roll as a ratio (new / old) or as a gap (new - old): use one "
+                 "`method=` in every `adjusted()`, or two programs"])
+    return False
+
+
+def adjusted(x, dividends: bool = False, method: str = "ratio") -> Expr:
     """The adjusted value of a raw price or volume (design 0020): ``x / M(t)`` for a price, ``x · M_split(t)``
     for a volume, where ``M(t)`` is the product of the adjustment factors that have taken effect by the row
     (``1 / q`` for a split of ``q`` new shares per old, ``new / old`` for a roll, and with ``dividends=True``
@@ -3159,6 +3858,12 @@ def adjusted(x, dividends: bool = False) -> Expr:
     is refused (W0214, W0215). ``as_traded(x)`` turns it back into a price in the shares trading on that
     bar.
 
+    ``method="difference"`` is for futures whose rolls are given as price gaps (Panama adjustment): ``x - G(t)``,
+    where ``G(t)`` is the sum of the gaps ``new - old`` of the rolls that have taken effect by the row, starting at 0.
+    Its type is ``back-adjusted price``, a price up to an offset: a difference of two is a ``Price``, a price shifts
+    one, averages of it are back-adjusted prices and two compare, but it has no ratio, logarithm or fixed level
+    (W0214). Its actions table holds difference rolls only.
+
     The program gains an event input, ``actions``: ``backtest(..., actions=table)`` (``weir.actions``) and
     ``live.event("actions", instrument, known_at=..., effective=..., split=...)`` feed it."""
     loc = caller_loc()
@@ -3169,6 +3874,10 @@ def adjusted(x, dividends: bool = False) -> Expr:
     if not isinstance(dividends, (bool, np.bool_)):
         return _adj_misuse(f"`dividends=` of `adjusted` must be True or False, found {dividends!r}", loc,
                            "dividends=", ["`adjusted(close, dividends=True)` adjusts for cash dividends too"])
+    if not isinstance(method, str) or method not in ("ratio", "difference"):
+        return _adj_misuse(f"`method=` of `adjusted` must be \"ratio\" or \"difference\", found {method!r}", loc,
+                           "method=", ["`\"ratio\"` (the default) multiplies by the rolls' new / old; `\"difference\"` "
+                                       "subtracts their gaps, new - old (Panama)"])
     base = x.ty if x.ty.tick is None else Price
     if x.ty.adjusted:
         return _adj_misuse(f"`adjusted` of `{x.ty.name}`: the value is already adjusted", loc, "already adjusted",
@@ -3177,6 +3886,18 @@ def adjusted(x, dividends: bool = False) -> Expr:
     if base not in (Price, Volume):
         return _adj_misuse(f"`adjusted` takes a raw price or volume, found `{x.ty.name}`", loc,
                            f"this is {x.ty.name}", ["a ratio has no scale to adjust: use it as it is"])
+    if method == "difference":
+        if ctx.get("chain"):
+            return _adj_misuse("`adjusted(..., method=\"difference\")` in a program that trades a futures chain", loc,
+                               "method=", ["a chain's rolls are ratios (design 0038): use `adjusted(close)`"])
+        if base == Volume or dividends:
+            what = "of a volume" if base == Volume else "with `dividends=True`"
+            return _adj_misuse(f"`adjusted(..., method=\"difference\")` {what}: it moves futures prices by their rolls' "
+                               "gaps only", loc, "method=", ["a roll leaves the volume alone: use `volume` itself"
+                                                             if base == Volume else "a future pays no dividend: drop "
+                                                             "`dividends=`"])
+    if not _one_method(ctx, method, loc):
+        return _poison(loc)
     if base == Volume and dividends:
         return _adj_misuse("`adjusted(volume, dividends=True)`: a dividend doesn't change the share count", loc,
                            "dividends=True", ["adjust the volume for splits only: `adjusted(volume)`"])
@@ -3184,8 +3905,10 @@ def adjusted(x, dividends: bool = False) -> Expr:
         return _adj_misuse("`adjusted(..., dividends=True)` needs the signal's raw `close: Price` input", loc,
                            "no close", ["a dividend's factor is `1 - D / previous close`, from the instrument's "
                                         "own raw close: add an input `close: Price`"])
-    from .events import ROLL, SPLIT
+    from .events import GAP, ROLL, SPLIT
     x = _as_float(x, loc)
+    if method == "difference":
+        return Expr("sub", (x, _adjust_read(ctx, GAP, Price, loc)), (), BACK_ADJUSTED, loc)
     q = _adjust_read(ctx, SPLIT, Ratio, loc)
     if base == Volume:  # volume / prod q: `adjusted volume`, volume / adj_split
         return Expr("div", (x, q), (), Volume / Type.unit(adj_split=1), loc)
@@ -3201,7 +3924,8 @@ def as_traded(x) -> Expr:
     """An adjusted value as a price in the shares trading on that row (design 0020): ``x`` multiplied by ``M(t)`` raised
     to the exponents it carries, so ``as_traded(ema(adjusted(close), 20))`` is the 20-row EMA across splits as a
     chart drawn on that row shows it. Causal, since ``M(t)`` is known at the row, and accepted wherever a price
-    that traded is (a stop, a fixed level). ``as_traded(adjusted(close))`` is ``close`` up to one rounding: use
+    that traded is (a stop, a fixed level). A back-adjusted price (``method="difference"``) comes back as ``x + G(t)``,
+    in the contract trading on that row. ``as_traded(adjusted(close))`` is ``close`` up to one rounding: use
     ``close`` itself where the raw value is meant."""
     loc = caller_loc()
     ctx = _adjust_ctx("as_traded", loc)
@@ -3211,6 +3935,8 @@ def as_traded(x) -> Expr:
     if x.ty.vendor:
         report(Diagnostic("W0215", f"`as_traded` of `{x.ty.name}`: Weir doesn't know the factors a vendor applied",
                           loc, "adjusted by the vendor",
+                          ["give the contracts' raw prices and a table of their rolls in `actions=`, and derive the "
+                           "adjustment: `adjusted(close, method=\"difference\")`"] if x.ty.is_point else
                           ["give raw prices and `actions=` so Weir can derive the adjustment: "
                            "`weir.actions.unadjust(bars, actions, as_of=...)` turns the vendor's bars back"]))
         return _poison(loc)
@@ -3218,7 +3944,11 @@ def as_traded(x) -> Expr:
         return _adj_misuse(f"`as_traded` of `{x.ty.name}`: nothing to convert", loc, "not adjusted",
                            ["`as_traded(x)` takes a value derived with `adjusted()`; a raw price already is in the "
                             "shares that trade"])
-    from .events import ROLL, SPLIT
+    from .events import GAP, ROLL, SPLIT
+    if x.ty.is_point:
+        if not _one_method(ctx, "difference", loc):
+            return _poison(loc)
+        return Expr("add", (x, _adjust_read(ctx, GAP, Price, loc)), (), Price, loc)
     exps = x.ty.adj()
     out = x
     factors = ((exps.get("adj_split", 0), lambda: _adjust_read(ctx, SPLIT, Ratio, loc), True),

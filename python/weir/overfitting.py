@@ -34,7 +34,7 @@ import numpy as np
 
 from . import durations
 from .clock import as_index, time_index
-from .frames import pandas_float64
+from .frames import LABELS, pandas_float64
 from .sums import aligned, dot, matmul
 
 __all__ = [
@@ -408,6 +408,40 @@ def _solve_n_eff(target: float, sd_sr: float, n: int) -> float:
         if hi / lo < 1 + 1e-12:
             break
     return math.sqrt(lo * hi)
+
+
+def _grid_projections(Z, starts, multipliers, most: int) -> np.ndarray:
+    """Design 0027, §4.6: ``g · z`` of each column of ``Z`` (a trial's
+    standardised returns, one row per block of a dataset's grid) in each draw:
+    one row per trial, one column per draw. ``multipliers(starts)`` gives the
+    draws of the blocks that begin at ``starts``, one row per block, and is
+    asked for ``most`` blocks at a time."""
+    Y = None
+    for a in range(0, len(starts), most):
+        g = multipliers(starts[a:a + most])
+        part = matmul(Z[a:a + most].T.astype(np.float32), g)
+        Y = part if Y is None else Y + part
+    return Y
+
+
+def _ledger_statistics(sharpes, M, chosen) -> dict:
+    """§4.6's figures for one trial, ``chosen`` = (Sharpe ratio, periods,
+    skew, kurtosis) or None, against the counted trials' ``sharpes`` and their
+    pooled null maxima ``M`` (None: not known)."""
+    n = len(sharpes)
+    V = float(np.var(sharpes, ddof=1)) if n > 1 else 0.0
+    out = {"n_ledger": n, "V_ledger": V, "n_eff_ledger": math.nan, "dsr_ledger": math.nan,
+           "dsr_eff_ledger": math.nan, "p_max_ledger": math.nan}
+    em = None if M is None else float(M.mean())
+    if em is not None:
+        out["n_eff_ledger"] = _solve_n_eff(em, math.sqrt(V), n)
+    if chosen is not None:
+        sr, T, skew, kurt = chosen
+        out["dsr_ledger"] = _psr(sr, math.sqrt(V) * _expected_max(n), T, skew, kurt)
+        if em is not None:
+            out["dsr_eff_ledger"] = _psr(sr, em, T, skew, kurt)
+            out["p_max_ledger"] = float((1 + np.count_nonzero(M >= sr)) / (len(M) + 1))
+    return out
 
 
 MIN_PERIODS = 30
@@ -1111,7 +1145,8 @@ def ic_series(fwd, method: str = "spearman", *, horizon=None, overlap: str = "ha
     default), ``"skip"`` (the sweep's row, Sharpe ratio and interval, from every
     ``horizon``-th period only, counted from the first finite one) or ``"iid"`` (the interval as if the periods were independent, which
     warns W0977). Without a horizon a sweep warns W0977 and uses the
-    independent interval; ``horizon=1`` says the periods don't overlap.
+    independent interval; ``horizon=1`` says the periods don't overlap. A label
+    of a training set, ``ts.y["fwd_20"]``, brings its own horizon.
 
     The function returned carries ``horizon`` and ``overlap`` as attributes,
     which the sweep reads; a score function of your own may set them too.
@@ -1120,6 +1155,8 @@ def ic_series(fwd, method: str = "spearman", *, horizon=None, overlap: str = "ha
 
     if method not in ("spearman", "pearson"):
         raise ValueError(f"method must be 'spearman' or 'pearson', not {method!r}")
+    if horizon is None:  # a training set's label knows how far it looks ahead (design 0030, D12)
+        horizon = (getattr(fwd, "attrs", None) or {}).get(LABELS, {}).get(getattr(fwd, "name", None))
     horizon = _check_horizon(horizon)
     if overlap not in OVERLAPS:
         raise ValueError(f"overlap= must be one of {', '.join(map(repr, OVERLAPS))}, not {overlap!r}")

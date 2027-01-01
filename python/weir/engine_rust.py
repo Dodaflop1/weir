@@ -81,11 +81,16 @@ class _AdjustState:
         self._get, self._set = get, set_memo
 
     def _state(self):
-        buf = (ctypes.c_double * 8)()
-        self._get(buf, 8)
+        buf = (ctypes.c_double * 9)()
+        self._get(buf, 9)
         return list(buf)
 
-    r = property(lambda self: self._state()[2])  # the product of the rolls (design 0020, phase 3's W0217)
+    def rolled(self) -> tuple:
+        """The product of the rolls and the sum of their gaps (``engine_py.AdjustState.rolled``, for W0217)."""
+        st = self._state()
+        return st[2], st[8]
+
+    r = property(lambda self: self._state()[2])
     d = property(lambda self: self._state()[3])
     s = property(lambda self: self._state()[4])
     pending_count = property(lambda self: int(self._state()[7]))
@@ -301,6 +306,18 @@ def _declare_events(lib) -> None:
         "weir_panel_batch_long_absent_fills": ([v, ctypes.POINTER(_dptr), sz, sp, sp, sz, sz, sz, tp, sz, sp, sz, sz,
                                                 _dptr, ctypes.POINTER(_AbsentFill), sz, sp, ctypes.c_char_p, sz,
                                                 ctypes.POINTER(_PanelOverflow)], i32),
+        # design 0032: backtests in chunks
+        "weir_batch_run_new": ([v], v),
+        "weir_batch_run_free": ([v], None),
+        "weir_batch_run_rows": ([v, ctypes.POINTER(_dptr), sz, sz, _dptr, ctypes.c_char_p, sz,
+                                 ctypes.POINTER(_Overflow)], i32),
+        "weir_panel_batch_run_new": ([v, sz], v),
+        "weir_panel_batch_run_free": ([v], None),
+        "weir_panel_batch_run_add_lanes": ([v, sz], i32),
+        "weir_panel_batch_run_lanes": ([v], sz),
+        "weir_panel_batch_run_rows": ([v, ctypes.POINTER(_dptr), sz, sp, sp, sz, sz, _dptr, ctypes.c_char_p, sz,
+                                       ctypes.POINTER(_PanelOverflow)], i32),
+        "weir_panel_batch_run_absent_fills": ([v, ctypes.POINTER(_AbsentFill), sz], sz),
         "weir_stream_reserve_actions": ([v, sz], i32),
         "weir_stream_adjust_state": ([v, _dptr, sz], i32),
         "weir_stream_set_adjust_memo": ([v, d, d], i32),
@@ -641,6 +658,14 @@ class RustProgram:
             warn_overflow(overflow.count, int(cells[i]) if cells is not None else i, self._lots)
         return out
 
+    def batch_run(self) -> "RustBatchRun":
+        """``batch`` in several calls (design 0032, D3), as ``PyProgram.batch_run``."""
+        return RustBatchRun(self)
+
+    def panel_batch_run(self, lanes: int) -> "RustPanelBatchRun":
+        """``batch_panel_long`` in several calls, as ``PyProgram.panel_batch_run``."""
+        return RustPanelBatchRun(self, lanes)
+
     @property
     def fingerprint(self) -> int:
         return self._lib.weir_program_fingerprint(self._h)
@@ -658,6 +683,93 @@ class RustProgram:
     def restore_panel(self, data) -> "RustPanelStream":
         """A panel stream restored from ``data`` (``PanelStream::restore``)."""
         return RustPanelStream(self, _restore(self._lib, self._lib.weir_panel_stream_restore, self._h, data))
+
+
+class RustBatchRun:
+    """``weir_signals::BatchRun``, as ``engine_py.PyBatchRun``: a backtest given its rows in chunks."""
+
+    _free = "weir_batch_run_free"
+
+    def __init__(self, program: RustProgram):
+        self.program, self._lib = program, program._lib
+        self.rows, self._count, self._first = 0, 0, None
+        self._h = self._lib.weir_batch_run_new(program._h)
+        if not self._h:
+            raise RuntimeError("engine error: " + (self._lib.weir_last_error() or b"").decode())
+
+    def __del__(self):
+        if getattr(self, "_h", None):
+            getattr(self._lib, self._free)(self._h)
+            self._h = None
+
+    def run(self, columns) -> np.ndarray:
+        cols, ptrs = _col_ptrs(columns)
+        T = len(cols[0]) if cols else 0
+        out = np.empty((self.program.n_out, T), dtype=np.float64)
+        err = ctypes.create_string_buffer(512)
+        overflow = _Overflow()
+        rc = self._lib.weir_batch_run_rows(self._h, ptrs, len(cols), T, out.ctypes.data_as(_dptr), err, len(err),
+                                           ctypes.byref(overflow))
+        if rc != 0:
+            raise RuntimeError(f"engine error in the rows from {self.rows}: {err.value.decode()}")
+        if overflow.count:
+            self._first = self.rows + overflow.first_row if self._first is None else self._first
+            self._count += overflow.count
+        self.rows += T
+        return out
+
+    @property
+    def overflows(self) -> tuple:
+        return (self._count, self._first) if self.program._ticked else (0, None)
+
+
+class RustPanelBatchRun:
+    """``weir_signals::PanelBatchRun``, as ``engine_py.PyPanelBatchRun``: a panel backtest given its rows in
+    chunks."""
+
+    _free = "weir_panel_batch_run_free"
+    __del__, overflows = RustBatchRun.__del__, RustBatchRun.overflows
+
+    def __init__(self, program: RustProgram, lanes: int):
+        self.program, self._lib = program, program._lib
+        self.cells, self._count, self._first = 0, 0, None
+        self._h = self._lib.weir_panel_batch_run_new(program._h, lanes)
+        if not self._h:
+            raise RuntimeError("engine error: " + (self._lib.weir_last_error() or b"").decode())
+
+    @property
+    def lanes(self) -> int:
+        return self._lib.weir_panel_batch_run_lanes(self._h)
+
+    def add_lanes(self, n: int) -> None:
+        if self._lib.weir_panel_batch_run_add_lanes(self._h, n) != 0:
+            raise RuntimeError("engine error: " + (self._lib.weir_last_error() or b"").decode())
+
+    def run(self, columns, t, lane, rows: int, absent_fills=None) -> np.ndarray:
+        R = len(t)
+        cols, ptrs = _col_ptrs(columns)
+        row_ix, lane_ix = _usize(t), _usize(lane)
+        sp = ctypes.POINTER(ctypes.c_size_t)
+        out = np.empty((self.program.n_out, R), dtype=np.float64)
+        err = ctypes.create_string_buffer(512)
+        overflow = _PanelOverflow()
+        rc = self._lib.weir_panel_batch_run_rows(self._h, ptrs, len(cols), row_ix.ctypes.data_as(sp),
+                                                 lane_ix.ctypes.data_as(sp), R, rows, out.ctypes.data_as(_dptr), err,
+                                                 len(err), ctypes.byref(overflow))
+        if rc != 0:
+            raise RuntimeError(f"engine error in the cells from {self.cells}: {err.value.decode()}")
+        if absent_fills is not None:
+            n = self._lib.weir_panel_batch_run_absent_fills(self._h, None, 0)
+            made = np.empty(n, dtype=np.dtype(_AbsentFill))
+            self._lib.weir_panel_batch_run_absent_fills(self._h, made.ctypes.data_as(ctypes.POINTER(_AbsentFill)), n)
+            absent_fills += made.tolist()
+        if overflow.count:
+            if self._first is None:
+                at = np.flatnonzero((row_ix == overflow.first_row) & (lane_ix == overflow.first_lane))[0]
+                self._first = self.cells + int(at)
+            self._count += overflow.count
+        self.cells += R
+        return out
 
 
 class _Events:
@@ -985,7 +1097,7 @@ class RustStream:
         out = np.empty((self._n_out, T))
         pos = [0] * len(ends)
         adjust = self.adjust_state()
-        self.adjust_fed = np.empty((T, 3)) if adjust is not None else None  # design 0020: each row's (D, step, R)
+        self.adjust_fed = np.empty((T, 4)) if adjust is not None else None  # design 0020: each row's (D, step, R, G)
         try:
             for t in range(T):
                 for k, h in enumerate(ends):
@@ -993,7 +1105,7 @@ class RustStream:
                 out[:, t] = self.update_all([c[t] for c in cols])
                 if adjust is not None:
                     st = adjust._state()
-                    self.adjust_fed[t] = (st[3], st[4], st[2])
+                    self.adjust_fed[t] = (st[3], st[4], st[2], st[8])
             for k in range(len(ends)):
                 self._push_table(k, events[k][1], pos[k], np.inf)
         except BaseException:

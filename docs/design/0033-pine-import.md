@@ -33,7 +33,7 @@ So `scan`, the bracket forms and `timeframe` are enough for the language; the op
 ### 1.2 Conventions this builds on
 
 - **TradingView's fill rules are Weir's default** (0014 §4, 0016): market orders at the next open, brackets active from the bar after they are placed, gaps at the open, the nearer extreme first when a bar touches both levels, one position, limit entries that rest until filled.
-- **Rules can't read their position** (0014 D1). `when_in_position=`, `from_entry(r)`, `frozen=`, `breakeven=` and `exit_on_close=` are what exists.
+- **Rules couldn't read their position** (0014 D1) when this was designed; design 0036 has since added `Trade`, which the importer doesn't use. `when_in_position=`, `from_entry(r)`, `frozen=`, `breakeven=` and `exit_on_close=` are what it writes.
 - **`scan`** (issue #13): fixed state, a step that sees the previous state and current values; on a tick where a state-free value it reads is NaN, it outputs NaN and keeps its state.
 - **Comparisons with NaN are NaN** in Weir, not false, so `where` stays undefined during warm-up.
 - **`timeframe`** ([0018](0018-timeframes.md)): completed higher bars only, visible on the base row whose end reaches the bucket's end; `so_far` is a separate, named operator.
@@ -170,7 +170,7 @@ None of the prototype's five reconstructions holds such a call, and its classifi
 | P0110 | a call with history that Pine runs only on some bars: inside a series `if`, a `?:` branch, or the right-hand side of a v6 `and`/`or` (§3.2.1) | Weir's operators step on every bar; the translation would compute a different value silently |
 | P0201–P0206 | lookahead in the backtest, and synthetic charts (D11 a, §4.8) | each names its W01xx |
 | P0301 | a variable computed from the position | D9 |
-| P0302 | pyramiding, `close_entries_rule` | one position per strategy (0014 D4) |
+| P0302 | pyramiding, `close_entries_rule` | one entry at a time is what the importer translates; Weir has `pyramiding=` since 0036 |
 | P0303, P0304 | partial exits (`qty`, `qty_percent`); trailing stops (`trail_*`) | D8 |
 | P0305 | stop entries, `strategy.order`, `strategy.cancel`, a per-order `qty=` series, `strategy.risk.*` | D8 |
 | P0306 | exits at a distance in ticks (`profit=`, `loss=`) | `from_entry` is a ratio of the fill price |
@@ -446,8 +446,8 @@ error[P0301]: a variable is computed from the strategy's own position
 17 | filledNow = inPos and not inPos[1]
    |             ^^^^^^^^^^^^^^^^^^^^^^ `inPos` is `strategy.position_size > 0` (line 16)
    |
-   = help: Weir's rules can't read their position (design 0014, D1). The importer recognises a flat or
-           in-position guard on an order, the position's side, and exit levels relative to the entry price
+   = help: the importer recognises a flat or in-position guard on an order, the position's side, and exit
+           levels relative to the entry price. To write other rules by hand, give the strategy a `Trade` parameter
    = note: 8 more statements depend on this one (lines 13, 14, 23-32) and are refused with it
 
 weir: import refused (1 error). 7 of 16 statements that reach an order translate; 3 display statements dropped.
@@ -685,8 +685,8 @@ Each phase is a PR that leaves main green.
 ## 12. Out of scope
 
 - **Arrays, matrices, maps and objects.** A bounded array used as a queue of event values with a percentile over it (ATR Trend) is really a rolling quantile on an event clock; that is an engine feature (0019's order statistics, gated by a condition), not an importer one.
-- **Rules that read their position in general** (0014 D1), and with them most trade-management logic: time stops, scale-outs, re-entries after a stop.
-- **Order features Weir's broker doesn't have:** pyramiding, partial exits, trailing stops that activate intrabar, stop entries, exits at a fixed distance in ticks, fills at the signal bar's close.
+- **Rules that read their position in general** (Weir has them since 0036, as `Trade`), and with them most trade-management logic: time stops, scale-outs, re-entries after a stop.
+- **Orders the importer doesn't translate**: pyramiding, partial exits, stop entries and exits at a fixed distance in ticks (from `Trade`'s `entry_price`), which Weir has; and trailing stops that activate intrabar and fills at the signal bar's close, which it doesn't.
 - **Margin and liquidation** as TradingView simulates them, until 0022 is built; the validator names margin-call rows instead.
 - **Other symbols, lower timeframes, fundamentals and events** in `request.*` (0018 §10, 0023).
 - **Fetching scripts, results or data from TradingView**, and a hosted importer (§7.3).

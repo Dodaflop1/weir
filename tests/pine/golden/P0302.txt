@@ -1,4 +1,4 @@
-error[P0302]: `pyramiding` adds to an open position; Weir holds one position at a time
+error[P0302]: `pyramiding` adds to an open position, which the importer doesn't translate
  --> P0302.pine:3:34
   |
 3 | strategy("Example", pyramiding = 3)
