@@ -4913,6 +4913,10 @@ class Broker:
                 closing = closing + self.div
                 self.div = 0.0
             self.closed_slot = slot
+        elif self.dividend:  # an exit cut by the volume cap takes its share of them
+            share = self.div * (abs(q) / abs(self.qty))
+            pnl = pnl + share
+            self.div = self.div - share
         # a futures position closed at a roll's open and the bar's new one closed too are two exits, whatever the
         # broker: with one slot, the second is in no column (`Broker::settle` in Rust)
         shown = slot == 5 or self.two_exits
