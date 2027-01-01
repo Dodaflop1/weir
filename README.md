@@ -20,11 +20,11 @@ live.update(close=101.25, vol=300)
 
 Weir is a small compiled language for streaming time-series signals. It is embedded in Python, so you write ordinary Python and need no new syntax, and it runs on a Rust engine bundled in the wheel.
 
-**New to Weir?** Start with [docs/getting-started.md](docs/getting-started.md): a 15-minute guide from `pip install weir-signals` to a backtested strategy, then a chapter on [many instruments](docs/getting-started.md#9-many-instruments): panels, `cs_*` operators, sleeves and live panels. Every example there runs as it stands. The ones on this page show one piece each, and most need data of your own.
+**New to Weir?** Start with [the tutorial](docs/getting-started.md): a 15-minute guide from `pip install weir-signals` to a backtested strategy, then a chapter on [many instruments](docs/getting-started.md#9-many-instruments): panels, `cs_*` operators, sleeves and live panels. Every example there runs as it stands. The ones on this page show one piece each, and most need data of your own. The full documentation is at **[dodaflop1.github.io/weir](https://dodaflop1.github.io/weir/)**.
 
 ## See it in 30 seconds
 
-In a copy of this repository, `python examples/demo.py` reproduces everything below in about a second, using seeded synthetic data.
+[`demo.py`](examples/demo.py) reproduces everything below in a few seconds, using seeded synthetic data. To run it, install Weir with `pip install weir-signals`, save that file and [`svgplot.py`](examples/svgplot.py) in one folder, and run `python demo.py`.
 
 ### 1. The backtest that lies
 
@@ -1131,7 +1131,7 @@ cargo run --release --example weir-run -- mean_rev.weir-ir data.cols    # one li
 cargo run --release --example weir-run -- --panel momentum.weir-ir data.panel   # many instruments
 ```
 
-Tests save random programs and strategies, run them through `weir-run` and require Python's bits exactly. See [Running signals from Rust](docs/rust.md) for the file format, the version policy and the error types, and [design 0006](docs/design/0006-rust-api.md).
+Tests save random programs and strategies, run them through `weir-run` and require Python's bits exactly. See [Rust and C in detail](docs/rust.md) for the file format, the version policy and the error types, and [design 0006](docs/design/0006-rust-api.md).
 
 **The tick path doesn't allocate or panic.** Once a stream exists, `update` allocates nothing and never panics, for any input bits, rejected calls included; the one exception, a time window holding more points than it ever has, moves to start-up with `stream.reserve_time_windows(n)`. A counting allocator checks this on random programs of every kind, and `cargo fuzz` targets search for panics and live/backtest mismatches. C and C++ programs use the same engine through [`weir.h`](engine-capi/include/weir.h), which CI compiles and runs against on Linux, macOS and Windows ([guarantees, the C header and fuzzing](docs/rust.md#guarantees-on-the-tick-path)).
 
