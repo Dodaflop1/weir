@@ -112,10 +112,12 @@ GROUPS: list[tuple[str, str, list[str]]] = [
     ("Portfolios", "", ["portfolio", "Portfolio", "Weights", "PortfolioResult"]),
     ("Research and data checks", "",
      ["sweep", "SweepResult", "Returns", "check_data", "CheckReport", "research"]),
+    ("Training sets", "Features and labels for a model, from one function that keeps them apart.",
+     ["training_set", "TrainingSet"]),
     ("Errors and snapshots", "",
      ["WeirError", "WeirWarning", "EngineWarning", "explain_error", "SnapshotError", "WrongProgramError",
       "WrongKindError", "UnsupportedVersionError", "CorruptSnapshotError", "TruncatedSnapshotError"]),
-    ("Submodules", "Imported with the package: `from weir import ta`.", ["ta", "margin", "actions"]),
+    ("Submodules", "Imported with the package: `from weir import ta`.", ["ta", "margin", "actions", "labels", "ml"]),
 ]
 
 PROVISIONAL = "**Provisional.** "   # how a provisional submodule's intro starts
@@ -133,6 +135,8 @@ SUBMODULES: list[tuple[str, str, list[str] | None]] = [
      ["events", "unadjust", "split_column", "cash_column", "from_factor"]),
     ("account_rules", "A prop firm's evaluation rules, for `@strategy(account_rules=)`.",
      ["AccountRules", "DailyLoss", "MaxDrawdown", "before_close"]),
+    ("labels", "Labels for a `@training_set`.", None),
+    ("ml", "Training data for a model, and splits whose labels don't leak.", None),
     ("calendars", "Daily bars put on a calendar's sessions. `Calendar` itself is in `weir`.", ["restamp_daily"]),
     ("futures", PROVISIONAL + "The names below, `futures=` and what needs it (`roll_costs=`, `roll_fill=`, "
      "`contracts=`, `with_futures()`, `Margin.per_contract()`) may change in a 1.x feature release, with a changelog entry. Saved "
@@ -159,7 +163,7 @@ _COMPILED = ("fn", "event_inputs", "output_type")
 PRIVATE_ATTRIBUTES: dict[str, tuple] = {
     "IR": (ALL_BUT, "to_text"),
     "Expr": ("op", "args", "params", "ty", "coef", "level", "dev", "gate", "in_step", "clocks", "loc", "out_types",
-             "restated", "scan"),
+             "restated", "scan", "horizon", "leads", "pinned"),
     "Signal": _COMPILED,
     "Strategy": (*_COMPILED, "costs_used", "CASH_INPUT", "DELIST_INPUT", "ENTRY_INPUT", "MARGIN_CLOSE", "ROLL_INPUTS",
                  "SPLIT_INPUT", "TIME_INPUT"),

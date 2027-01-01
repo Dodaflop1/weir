@@ -14,6 +14,7 @@ strategies
 paper-trading
 reconciliation
 research
+training
 rust-signal
 /rust
 ```

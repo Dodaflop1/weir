@@ -738,6 +738,7 @@ def prepare(decl: EventDecl, table, *, single: bool) -> EventTable:
     from . import frames
     from .clock import to_us
     name = decl.name
+    frames.refuse_labels(name, None, {name: table})  # design 0030, D10
     cols, index = _table_columns(table, name)
     cols = frames.Columns(cols, f"the table of `{name}`")
     log = LOG_MARK in cols  # an event log (phase 2): `known_at` is the effective time less the delay
