@@ -100,7 +100,7 @@ pub(crate) const ADJUSTED_VERSION: u32 = 18;
 
 /// The first version with back-adjusted prices: difference rolls, the `actions` input's `gap` field (design 0020,
 /// phase 5).
-pub(crate) const GAP_VERSION: u32 = MAX_VERSION; // with design 0020's phase 4: one number, provisional
+pub(crate) const GAP_VERSION: u32 = broker::DIVIDEND_VERSION; // with design 0020's phase 4: one number
 
 /// The first version with event inputs (design 0023, phase 3).
 pub(crate) const EVENTS_VERSION: u32 = 17;
