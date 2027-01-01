@@ -2441,12 +2441,12 @@ class Signal:
         IR 27, and a strategy with a size series, ``size_at="decision"`` or
         ``lot=`` (design 0036, phase 3) is IR 29, and one whose rules read
         their ``Trade`` (its phase 4) IR 30. One that adds to a position or
-        closes it in parts (its phase 5) is IR 31, whatever else they have. A strategy or
-        portfolio with ``dividends="cash"`` (design 0020, phase 4) is IR 28
-        unless it has one of these. A program with a cross-sectional
-        operator of design 0024 (``cs_bucket``, ...) is IR 32. A strategy whose
-        orders are delayed (design 0026's stress) is IR 33, whatever else it has;
-        one that fills at the worst price is refused (W0501). A program with
+        closes it in parts (its phase 5) is IR 31. A strategy or portfolio with
+        ``dividends="cash"`` (design 0020, phase 4) is IR 28. A program with a
+        cross-sectional operator of design 0024 (``cs_bucket``, ...) is IR 32.
+        A strategy whose orders are delayed (design 0026's stress) is IR 33;
+        one that fills at the worst price is refused (W0501). Each has the
+        newest of what it uses. A program with
         ``min_count=`` or one of those operators has outputs named
         ``_cs_check0``, ... after its own: the group sizes, and whether each
         regression was solved, which a backtest here reads for its warnings
