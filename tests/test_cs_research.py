@@ -1,7 +1,7 @@
 """Cross-sectional research operators (design 0024): ``cs_quantile``, ``cs_median``, ``cs_std``,
 ``cs_winsorize``, ``cs_bucket`` and ``min_count=`` on every ``cs_*``.
 
-* **Oracles.** Quantiles against pandas' ``groupby().quantile`` bit for bit, ``nearest_rank`` against exact decimal
+* **Oracles.** Quantiles against pandas' ``groupby().quantile`` bit for bit (``linear``: see ``linear``), ``nearest_rank`` against exact decimal
   selection; the standard deviation against pandas and a lane-order Neumaier sum; winsorising against a numpy
   transcription of scipy's count rule and, where it is installed, scipy; buckets against the exact ``Fraction``
   formula, the ``cs_rank`` thresholds of case study 2 and ``pd.qcut``.
@@ -101,6 +101,20 @@ def nearest_rank(x, q):
     """The value at rank ``ceil(q n)``, ``q`` read as the decimal written."""
     s = sorted(x, key=lambda v: (v, math.copysign(1.0, v)))
     return s[max(math.ceil(Fraction(repr(q)) * len(s)), 1) - 1]
+
+
+def fused(a, b, c) -> float:
+    from test_rolling_stats import fused_multiply_add
+    return fused_multiply_add(float(a), float(b), float(c))
+
+
+def linear(x, q, multiply_add=lambda a, b, c: a * b + c):
+    """pandas' ``lo + (hi - lo) * f``, each operation rounded, as Weir computes it on every platform. Where pandas' C
+    compiler contracts that into one fused multiply-add (arm64), its value is the one with ``fused`` here."""
+    s = sorted(x, key=lambda v: (v, math.copysign(1.0, v)))
+    at = q * (len(s) - 1)
+    i = int(at)
+    return s[i] if i == at else multiply_add(s[i + 1] - s[i], at - i, s[i])
 
 
 def nearest(x, q):
@@ -205,6 +219,14 @@ def check_oracles(seeds=range(N_PANELS), engine="python") -> set:
                     else:
                         want = np.full(len(df), np.nan)
                         want[inside] = grouped.quantile(q, interpolation=m).to_numpy()[gid[inside].astype(int)]
+                    if m == "linear":
+                        # as `test_rolling_stats.linear_reference`: Weir bit for bit the unfused value, and pandas
+                        # that or exactly the fused one
+                        theirs, want = want, expected(df, by, among, lambda x: linear(x, q))
+                        if not equal(theirs, want):
+                            one = expected(df, by, among, lambda x: linear(x, q, fused))
+                            if not equal(theirs, np.where(theirs == one, one, want)):
+                                bad.add("pandas' linear")
                     if not equal(col[f"q{i}_{j}"], want):
                         bad.add(f"quantile {m}")
             if not same(col["median"], col[f"q{QS.index(0.5)}_0"]):
@@ -327,6 +349,28 @@ class Oracles(unittest.TestCase):
 
     def test_every_op_matches_its_oracle(self):
         self.assertEqual(check_oracles(), set())
+
+    def test_pandas_may_fuse_linear_and_weir_may_not(self):
+        """On arm64 pandas' ``linear`` is a fused multiply-add: that passes, any other value and a fused Weir don't."""
+        real = pd.core.groupby.SeriesGroupBy.quantile
+
+        def quantile(off):
+            def of(self, q, interpolation="linear"):
+                out = real(self, q, interpolation=interpolation)
+                if interpolation == "linear":
+                    out[:] = [linear(x.dropna().to_numpy(), q, fused) for _, x in self]
+                    out.iloc[:1] += off
+                return out
+            return mock.patch.object(pd.core.groupby.SeriesGroupBy, "quantile", of)
+
+        with quantile(0.0):
+            self.assertEqual(check_oracles(range(4)), set())
+        with quantile(1e-9):
+            self.assertEqual(check_oracles(range(4)), {"pandas' linear"})
+        ours = engine_py.quantile_of
+        with mock.patch.object(engine_py, "quantile_of", lambda s, q, interp: linear(s, q, fused) if interp == 0
+                               else ours(s, q, interp)):
+            self.assertIn("quantile linear", check_oracles(range(4)))
 
     def test_the_panels_make_the_lane_order_visible(self):
         x = np.array(ORDER_SENSITIVE)
@@ -503,6 +547,24 @@ class Rust(unittest.TestCase):
                 self.assertTrue(same(whole[:, ~first], mat(quiet(new.warmup, df[~first]))), (seed, a, b))
 
 
+class OtherBuild:
+    """numpy's generator as another platform may build it: ``normal`` fused, and the draws from the distribution's tail,
+    which go through the C library, one unit in the last place off."""
+
+    def __init__(self, rng):
+        self.rng = rng
+
+    def __getattr__(self, name):
+        return getattr(self.rng, name)
+
+    def standard_normal(self, size=None):
+        z = self.rng.standard_normal(size)
+        return np.where(np.abs(z) > 3.654, np.nextafter(z, np.inf), z)
+
+    def normal(self, loc=0.0, scale=1.0, size=None):
+        return np.vectorize(fused, otypes=[float])(scale, self.standard_normal(size), loc)
+
+
 class Goldens(unittest.TestCase):
     """``tests/golden/v32_panel_cs_research*`` were written once from ``cs_research_golden_program`` by the Python
     engine; the Rust engine is checked against them by ``cargo test``."""
@@ -529,11 +591,28 @@ class Goldens(unittest.TestCase):
             self.assertEqual(ins.split(), [g._hex(c[i]) for c in cols])
             self.assertEqual(outs.split(), [g._hex(v) for v in out[:, i]], i)
 
+    def test_the_inputs_are_the_same_bits_on_every_platform(self):
+        import cs_research_golden_program as g
+        (cols, presence), real = g.panel(), np.random.default_rng
+        with mock.patch.object(np.random, "default_rng", lambda seed: OtherBuild(real(seed))):
+            others, there = g.panel()
+            drawn = np.random.default_rng(2800).normal(1, 0.3, 1000)
+        self.assertTrue(same(np.array(cols), np.array(others)) and np.array_equal(presence, there))
+        self.assertFalse(same(drawn, g.normal(real(2800), 1, 0.3, 1000)))  # the other build is another one
+
     def test_the_python_engine_still_gives_the_bits(self):
+        self.still_the_bits(lambda sig: engine_py.PyProgram(sig.ir, sig.program_text))
+
+    @unittest.skipUnless(weir.engine() == "rust", "the Rust engine is not built")
+    def test_the_rust_engine_gives_the_bits(self):
+        """``cargo test`` checks this too, but not on every platform a wheel is made for."""
+        self.still_the_bits(lambda sig: weir.engine_rust.RustProgram(sig.ir, sig.program_text()))
+
+    def still_the_bits(self, program):
         import cs_research_golden_program as g
         sig = g.v32_panel_cs_research
         cols, presence = g.panel()
-        cube = g.run(engine_py.PyProgram(sig.ir, sig.program_text))
+        cube = g.run(program(sig))
         golden = self.lines(f"{sig.name}.panel-golden")
         self.assertEqual(golden[0].split(), ["lanes", str(g.LANES), "rows", str(g.ROWS)])
         self.assertEqual(len(golden) - 1, int(presence.sum()))
