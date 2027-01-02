@@ -6193,7 +6193,7 @@ mod tests {
     #[test]
     fn the_flag_word_at_ir_23() {
         // IR 24: calendar fields, no broker bit; IR 25: account rules, bit 11
-        assert_eq!(crate::ir::MAX_VERSION, SCALING_VERSION); // IR 31: scaling, bit 16; IR 30: trade state, bit 15; IR 29: sizing, bit 14; IR 27: LUC-178, bit 13; IR 26: rolls, bit 12
+        assert_eq!(crate::ir::MAX_VERSION, SCALING_VERSION + 1); // IR 32: design 0024's `cs_*` ops, no broker bit; IR 31: scaling, bit 16; IR 30: trade state, bit 15; IR 29: sizing, bit 14; IR 27: LUC-178, bit 13; IR 26: rolls, bit 12
         assert_eq!(parse_flag_word("18", 28), Ok(18));
         assert_eq!(flagged_params(18), flagged_params(2)); // no params
         assert_eq!(parse_flag_word("8201", 27), Ok(8201));

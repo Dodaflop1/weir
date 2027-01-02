@@ -30,9 +30,9 @@ import numpy as np
 from . import categories, checks, clock, engine_py, events, frames, ledger, panel, ticks
 from .diagnostics import _PKG_DIR, Diagnostic, Loc, WeirError, WeirWarning
 from .live import EventsMixin
-from .expr import (_TA_USES, _TIME_INPUTS, _TRACES, _TRAINING, CALENDAR_FIELDS, CO_KINDS, INTERPOLATIONS,
-                   OPERATORS_0040, RANK_METHODS, ROLLING_0019, TIMEZONES, Expr, _as_float, _poison, _public_name,
-                   _tick_mismatch, _tick_size_error, report)
+from .expr import (_CS_CHECKS, _TA_USES, _TIME_INPUTS, _TRACES, _TRAINING, CALENDAR_FIELDS, CHECK_NAME, CO_KINDS, CS_0024,
+                   INTERPOLATIONS, OPERATORS_0040, RANK_METHODS, ROLLING_0019, TIMEZONES, Expr, _as_float, _poison,
+                   _public_name, _tick_mismatch, _tick_size_error, report)
 from .units import ANNOTATION_TYPES, Price, Ratio, Time, Type, tick_text
 
 IR_VERSION = 6  # 6: panel programs (cs_* ops, `lanes 1`); 5: fixed point; other programs still use v4
@@ -199,6 +199,11 @@ TRADE_IR_VERSION = 30
 # `engine_py.scaling_output_names`. Such a program is IR 31 by `save()` and `to_text()` alike, whatever else it has;
 # every other program keeps its version and its text.
 SCALING_IR_VERSION = 31
+# IR 32 adds the cross-sectional research operators (design 0024): `cs_quantile`, `cs_std`, `cs_winsorize` and
+# `cs_bucket`, each with the three args of every cs op, and `cs_reg`, a regression across instruments. A program with
+# one is IR 32 by `save()` and `to_text()` alike, whatever else it has; every other program keeps its version and its
+# text (`min_count=` compiles to older ops).
+CS_RESEARCH_IR_VERSION = 32
 _TICK_PARAMS = {"imul", "t2p", "p2t"}
 
 # `scan` takes any number of args (its captures) and is followed by k-1 `slot`
@@ -221,6 +226,10 @@ ARITY = {
     # cross-sectional ops (design 0004): (value, by, among); an empty by / among slot is a constant NaN
     "cs_rank": 3, "cs_mean": 3, "cs_demean": 3, "cs_zscore": 3, "cs_count": 3, "cs_top": 3, "cs_bottom": 3,
     "cs_sum": 3,
+    # design 0024 (IR 32; see `expr.CS_0024`), params: (q, interpolation), (ddof), (lower, upper), (k)
+    "cs_quantile": 3, "cs_std": 3, "cs_winsorize": 3, "cs_bucket": 3,
+    # and the regression, (y, by, among, absorb, x1 .. xp), params (kind, exposure, p, min): 4 + p args
+    "cs_reg": None,
     # a panel strategy's account total (design 0004, phase 5): (x, -, -), params (n_sleeves, sleeve); IR 8
     "cs_account": 3,
     # a higher timeframe's accessor (design 0018): (x, t), params (kind, mode, period, origin, bar, table)
@@ -390,13 +399,27 @@ class IR:
     # Design 0038, phase 1: the futures chain the program trades (a `weir.futures.Futures`), or None. Its chain
     # stage runs before the program, on the Python engine only until phase 3 writes it into the IR.
     futures: object = field(default=None, compare=False, repr=False)
+    # Design 0024, D9: outputs after the signal's own that a backtest and a live panel read, count (W0921) and drop,
+    # and what each check of a cross-sectional op reads among them (a `ShortGroups`)
+    hidden: int = 0
+    cs_checks: list = field(default_factory=list)
+    cs_name: str | None = None  # the first cross-sectional function the signal calls, as written (W0938)
 
     @property
     def output(self) -> int:
         """The output of a single-output signal."""
-        if len(self.outputs) != 1:
+        if self.n_outputs != 1:
             raise ValueError("this signal has several outputs; use `outputs`")
         return self.outputs[0]
+
+    @property
+    def n_outputs(self) -> int:
+        """How many outputs the signal has: ``outputs`` without the hidden ones after them (design 0024, D9)."""
+        return len(self.outputs) - self.hidden
+
+    def output_labels(self, names) -> list:
+        """A name per output: ``names`` for the signal's own, then the hidden ones'."""
+        return [*names, *(f"_cs_check{j}" for j in range(self.hidden))]
 
     @cached_property
     def adjusted(self) -> bool:
@@ -450,8 +473,12 @@ class IR:
         their ``Trade`` (its phase 4) IR 30. One that adds to a position or
         closes it in parts (its phase 5) is IR 31. A broker or portfolio paid
         cash dividends (design 0020, phase 4) and a program with back-adjusted
-        prices (its phase 5) are IR 28. Each has the newest of what it uses."""
-        if self.scaling:
+        prices (its phase 5) are IR 28. A program with a cross-sectional
+        operator of design 0024 (``cs_bucket``, ``cs_winsorize``, ...) is
+        IR 32. Each has the newest of what it uses."""
+        if self.cs_research:  # design 0024
+            lines = [f"weir-ir {CS_RESEARCH_IR_VERSION}", *self.declarations()]
+        elif self.scaling:
             lines = [f"weir-ir {SCALING_IR_VERSION}", *self.declarations()]
         elif self.trade_state:
             lines = [f"weir-ir {TRADE_IR_VERSION}", *self.declarations()]
@@ -601,7 +628,7 @@ class IR:
             if ty.tick is not None:
                 line += f" tick={ty.tick.numerator}/{ty.tick.denominator}"
             lines.append(line)
-        names = names or [f"out{j}" for j in range(len(self.outputs))]
+        names = names or self.output_labels(f"out{j}" for j in range(self.n_outputs))
         return lines + [f"output {j} {n} {_unit_token(self.nodes[o].ty)}"
                         for j, (n, o) in enumerate(zip(names, self.outputs))]
 
@@ -655,6 +682,12 @@ class IR:
         """Whether the program uses an operator of design 0019 (rolling order statistics, co-moments and
         regression, `rolling_meandev`, `rolling_weighted`; IR 14)."""
         return any(n.op in ROLLING_0019 for n in self.walk())
+
+    @cached_property
+    def cs_research(self) -> bool:
+        """Whether the program uses an operator of design 0024 (`cs_quantile`, `cs_std`, `cs_winsorize`,
+        `cs_bucket`, `cs_reg`; IR 32)."""
+        return any(n.op in CS_0024 for n in self.walk())
 
     @cached_property
     def operators_0040(self) -> bool:
@@ -994,16 +1027,57 @@ class EventSpec:
         return len(self.decl.fields) + 2
 
 
-def lower(outputs, n_inputs: int, events=None) -> IR:
+@dataclass(frozen=True)
+class ShortGroups:
+    """One check of a cross-sectional op (design 0024, D9): ``expr.CsCheck`` with the hidden outputs that hold the
+    groups' member count and, for a regression, its status."""
+    name: str
+    kind: int
+    count: int
+    bound: tuple
+    status: int | None = None
+
+
+def _cs_checks(roots, checks) -> list:
+    """The checks among ``checks`` whose result an output reads (an op the signal computes and drops isn't counted)."""
+    if not checks:
+        return []
+    seen, stack = set(), list(roots)
+    while stack:
+        e = stack.pop()
+        if id(e) not in seen:
+            seen.add(id(e))
+            stack.extend(e.args)
+            if e.gate is not None:
+                stack.append(e.gate)
+    return [c for c in checks if id(c.result) in seen]
+
+
+def lower(outputs, n_inputs: int, events=None, checks=()) -> IR:
     """Flatten an expression graph into a topologically sorted IR with
     common-subexpression elimination and constant folding. ``outputs`` is one
     expression or a list of them; shared work between outputs is merged.
     ``events``: the event inputs' declarations (design 0023); values on an
-    event clock become nodes of that input's event program."""
+    event clock become nodes of that input's event program. ``checks``: the
+    trace's ``expr.CsCheck``s; what they read becomes hidden outputs after the
+    others (design 0024, D9)."""
     roots = list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]
     lw = _Lowerer(n_inputs, events=list(events) if events else None)
     outs = lw.run(roots)
-    ir = IR([], lw.nodes, outs, lw.derived, lw.cs_loc, lw.tf_loc, lw.rolling_loc)
+    n_own, hidden, found = len(outs), [], []
+    called = None  # the first cross-sectional function, as the user wrote it
+    for c in _cs_checks(roots, checks):
+        if c.kind == CHECK_NAME:
+            called = called or c.name
+            continue
+        nodes = lw.run([c.count] if c.status is None else [c.count, c.status])
+        hidden += [n for n in nodes if n not in hidden]
+        check = ShortGroups(c.name, c.kind, n_own + hidden.index(nodes[0]), c.bound,
+                            None if c.status is None else n_own + hidden.index(nodes[1]))
+        if check not in found:  # one call lowered twice, or two calls that say the same
+            found.append(check)
+    ir = IR([], lw.nodes, outs + hidden, lw.derived, lw.cs_loc, lw.tf_loc, lw.rolling_loc)
+    ir.hidden, ir.cs_checks, ir.cs_name = len(hidden), found, called
     if events:
         ir.events = [EventSpec(d, tuple(lw.subs[k].nodes) if k in lw.subs else ()) for k, d in enumerate(events)]
     return ir
@@ -1084,7 +1158,7 @@ def _engine(engine: str | None, ir: IR | None = None):
     the rolling operators of design 0019, capacity brokers (design 0021) and margin and financing (design 0022)
     since their phase 2, event inputs (design 0023) since its phase 3, adjusted prices (design 0020) since
     its phase 2, account rules (design 0037) since its phase 2, and futures chains (design 0038) since its phase
-    3."""
+    3, and design 0024's cross-sectional operators since its phase 3."""
     if engine in (None, "auto", "rust"):
         from . import engine_rust
         # engine="rust" without the library raises below; it doesn't warn first
@@ -1306,6 +1380,7 @@ class Signal:
         _TIME_INPUTS.append([a for a in args if isinstance(a, Expr) and a.ty.is_time])
         _TA_USES.append(set())  # the `weir.ta` functions it calls, for `explain()`
         _TRAINING.append(None)  # design 0030: `lead` is an error here, unless a training set's function is running
+        _CS_CHECKS.append([])  # design 0024: the cross-sectional ops a backtest counts groups for
         try:
             out = self._run_fn(args)
         except WeirError as e:  # a fatal error (e.g. `if series:`) still reports earlier ones
@@ -1316,6 +1391,7 @@ class Signal:
             _TIME_INPUTS.pop()
             _TRAINING.pop()
             self._ta_uses = sorted(_TA_USES.pop())
+            self._cs_uses = _CS_CHECKS.pop()
         fnode, start, indent, filename = where
         ret_loc = None
         if fnode is not None:
@@ -1439,13 +1515,21 @@ class Signal:
         outs = list(out.values()) if isinstance(out, dict) else [out]
         self._check_restated(outs, out, where)
         if isinstance(out, dict):  # several outputs share one program (CSE across outputs)
-            ir = lower([_as_float(v) for v in out.values()], len(inputs), decls)
+            ir = lower([_as_float(v) for v in out.values()], len(inputs), decls, self._cs_uses)
             ty = {name: v.ty for name, v in out.items()}
         else:
-            ir, ty = lower(_as_float(out), len(inputs), decls), out.ty
+            ir, ty = lower(_as_float(out), len(inputs), decls, self._cs_uses), out.ty
+        taken = set(ir.output_labels(())).intersection(out if isinstance(out, dict) else ())
+        if taken:  # design 0024, D9
+            name = min(taken)
+            raise WeirError([Diagnostic("W0401", f"`{self.name}` can't have an output named `{name}`", out[name].loc,
+                                        "a name Weir uses", [f"this program has an output of its own called `{name}`, "
+                                        "which counts the instruments behind a `cs_*` function (W0921): choose "
+                                        "another name"])])
         ir.inputs = inputs + [(f"{f}({inputs[src][0]}, {tz})", Ratio) for f, tz, src in ir.derived]
         ir.futures = self.futures
         ir.ta = self._ta_uses
+        del self._cs_uses  # expressions: nothing after this reads them
         ir._restated = any(v.restated for v in outs)
         if decls:
             self._check_event_bars([d for d in decls if not d.actions], ir)  # `actions` reads rows at their start
@@ -2121,7 +2205,41 @@ class Signal:
         a panel's are the only ones the engine stores (the long entry point's
         output selection), one instrument's are taken from the full run.
         ``absent_fills``: for a portfolio, a list that gets a panel's fills in
-        instruments without a row (``Portfolio._absent_fills``)."""
+        instruments without a row (``Portfolio._absent_fills``). The hidden
+        outputs (design 0024, D9) are counted here (W0921, W0922) and dropped."""
+        if self.ir.hidden:
+            n = self.ir.n_outputs
+            if outputs is not None:
+                outputs = [*outputs, *range(n, n + self.ir.hidden)]
+            out = self._run_raw(layout, eng, outputs, absent_fills)
+            self._cs_warnings(layout, out[len(out) - self.ir.hidden:])
+            return out[:len(out) - self.ir.hidden]
+        return self._run_raw(layout, eng, outputs, absent_fills)
+
+    def _cs_warnings(self, layout: "Layout", hidden) -> None:
+        """W0921 and W0922 (design 0024, D11): the groups a cross-sectional op couldn't serve, once per case with the
+        count and the first timestamp. ``hidden``: the hidden outputs, one value per row (of the frame given)."""
+        from . import cs_checks
+        if layout.kind is None:
+            index = layout.index
+            row = np.arange(hidden.shape[1])
+            index = None if index is None or isinstance(index, frames.Native) else index
+
+            def at(r):
+                return f"row {r}" if index is None else str(index[r])
+        else:
+            t, _, cells = layout.engine
+            row = np.empty(hidden.shape[1], dtype=np.int64)  # each frame row's timestamp, as a grid row
+            row[np.arange(len(t)) if cells is None else np.asarray(cells)] = t
+            where = np.flatnonzero
+
+            def at(r):
+                return str(layout.long.level0[int(where(row == r)[0])])
+        for message in cs_checks.messages(self.name, self.ir, hidden, row, at):
+            warnings.warn(message, WeirWarning, stacklevel=engine_py._user_stacklevel())
+
+    def _run_raw(self, layout: "Layout", eng, outputs=None, absent_fills=None) -> np.ndarray:
+        """``_run`` with the hidden outputs, after the others."""
         program = self._program(eng)
         ev = {} if layout.events is None else {"events": layout.events}  # design 0023: each event input's table
         if self.ir.adjusted and layout.events is not None:  # design 0020: the capacity, checked before running
@@ -2296,13 +2414,19 @@ class Signal:
         ``lot=`` (design 0036, phase 3) is IR 29, and one whose rules read
         their ``Trade`` (its phase 4) IR 30. One that adds to a position or
         closes it in parts (its phase 5) is IR 31. A strategy or portfolio with
-        ``dividends="cash"`` (design 0020, phase 4) is IR 28. Each has the
-        newest of what it uses."""
+        ``dividends="cash"`` (design 0020, phase 4) is IR 28. A program with a
+        cross-sectional operator of design 0024 (``cs_bucket``, ...) is IR 32.
+        Each has the newest of what it uses. A program with
+        ``min_count=`` or one of those operators has outputs named
+        ``_cs_check0``, ... after its own: the group sizes, and whether each
+        regression was solved, which a backtest here reads for its warnings
+        (W0921, W0922) and drops."""
         self._check_saveable()
         table = self._saved_table(contracts)
         if self.ir.derived:
             return self._calendar_saved_text(table)
-        version = (SCALING_IR_VERSION if self.ir.scaling
+        version = (CS_RESEARCH_IR_VERSION if self.ir.cs_research
+                   else SCALING_IR_VERSION if self.ir.scaling
                    else TRADE_IR_VERSION if self.ir.trade_state
                    else SIZING_IR_VERSION if self.ir.sizing
                    else DIVIDENDS_IR_VERSION if self.ir.dividends or self.ir.gaps  # design 0020, phases 4 and 5
@@ -2356,6 +2480,8 @@ class Signal:
         else:
             outputs = list(self.output_type.items())
         lines += [f"output {j} {name} {_unit_token(ty)}" for j, (name, ty) in enumerate(outputs)]
+        n = len(outputs)  # the hidden outputs (design 0024): counts, each a ratio
+        lines += [f"output {n + j} {name} Ratio" for j, name in enumerate(self.ir.output_labels(()))]
         return "\n".join(lines + self.ir.node_lines(table)) + "\n"
 
     def _calendar_saved_text(self, table=None) -> str:
@@ -2364,7 +2490,8 @@ class Signal:
         ``derived``) among the declarations, where the fingerprint doesn't read them."""
         from . import __version__
         from . import calendars as cals
-        version = (SCALING_IR_VERSION if self.ir.scaling  # design 0036, phase 5: IR 31
+        version = (CS_RESEARCH_IR_VERSION if self.ir.cs_research  # design 0024: IR 32
+                   else SCALING_IR_VERSION if self.ir.scaling  # design 0036, phase 5: IR 31
                    else TRADE_IR_VERSION if self.ir.trade_state  # design 0036, phase 4: IR 30
                    else SIZING_IR_VERSION if self.ir.sizing  # its phase 3: IR 29
                    else DIVIDENDS_IR_VERSION if self.ir.dividends or self.ir.gaps  # design 0020, phases 4 and 5: IR 28
@@ -2773,6 +2900,7 @@ class LiveSignal(EventsMixin):
         # the engine checks the timestamps continue from the last tick
         out = (self._stream.feed(arrays) if tables is None
                else self._stream.feed(arrays, [("global", tb) for tb in tables]))
+        out = out[:self.signal.ir.n_outputs]  # without the hidden outputs (design 0024, D9)
         if self._watch:  # design 0020: each row fed, as `update` checks it
             st, exposed = self._stream.adjust_state(), self.signal._exposed_outputs()
             for r, (d, step, *roll) in enumerate(self._stream.adjust_fed):

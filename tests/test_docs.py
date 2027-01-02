@@ -727,7 +727,7 @@ class Reference(unittest.TestCase):
         # each design that adds a submodule adds its name here, so none is lost in a merge: a count can't tell
         self.assertEqual({m for m, _, _ in wr.SUBMODULES},
                          {"research", "ta", "margin", "actions", "account_rules", "calendars", "futures", "run", "ledger",
-                          "labels", "ml", "reconcile", "reconcile_adapters", "lint"})
+                          "labels", "ml", "reconcile", "reconcile_adapters", "lint", "factor"})
         for anchor in ("research.stats", "ta.rsi", "margin.funding_per_bar", "futures.NQ", "calendars.restamp_daily",
                        "actions.split_column", "ledger.recognise", "run.Runner", "reconcile.reconcile",
                        "reconcile_adapters.ibkr_flex", "lint.lint_paths"):

@@ -124,6 +124,8 @@ pub enum Kind {
     Operators,
     /// A panel signal with design 0040's operators: each lane keeps its own state.
     PanelOperators,
+    /// A panel signal with design 0024's cross-sectional research ops (IR 32), regressions among them.
+    PanelResearch,
     /// A strategy whose broker has percent costs (IR 21, design 0039): bit 8 of the flag word, the fractions at
     /// the edges of their range, off-grid constants on a tick grid, and the other blocks now and then.
     PercentCosts,
@@ -165,10 +167,11 @@ pub enum Kind {
     PanelScaling,
 }
 
-pub const KINDS: [Kind; 30] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy, Kind::Portfolio,
+pub const KINDS: [Kind; 31] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy, Kind::Portfolio,
                                Kind::Timeframe, Kind::PanelTimeframe, Kind::Rolling, Kind::PanelRolling,
                                Kind::Capacity, Kind::PanelCapacity, Kind::Margin, Kind::PanelMargin,
                                Kind::EntryOrders, Kind::PanelEntryOrders, Kind::Operators, Kind::PanelOperators,
+                               Kind::PanelResearch,
                                Kind::PercentCosts, Kind::PanelPercentCosts, Kind::Management, Kind::PanelManagement,
                                Kind::CostSeries, Kind::PanelCostSeries, Kind::Account, Kind::Sizing, Kind::PanelSizing,
                                Kind::TradeState, Kind::PanelTradeState, Kind::Scaling, Kind::PanelScaling];
@@ -211,6 +214,8 @@ struct Gen<'a> {
     node_line: Vec<usize>,
     /// Design 0019's rolling ops may be drawn (IR 14).
     rolling: bool,
+    /// Design 0024's cross-sectional ops may be drawn (IR 32).
+    research: bool,
     /// Design 0040's operators may be drawn (IR 20).
     operators: bool,
     /// Brokers are capacity brokers (IR 15, design 0021).
@@ -1037,6 +1042,9 @@ impl Gen<'_> {
             }
             _ => self.nan_const(),
         };
+        if self.research && self.rng.below(4) > 0 {
+            return self.cs_research(x, by, among);
+        }
         let (op, params) = match self.rng.below(8) {
             0 => ("cs_rank", format!("1 {}.0", self.rng.below(2))),
             1 => ("cs_mean", "0".into()),
@@ -1049,10 +1057,32 @@ impl Gen<'_> {
         };
         self.push(format!("{op} 3 {x} {by} {among} {params}"))
     }
+
+    /// An op of design 0024 (IR 32).
+    fn cs_research(&mut self, x: usize, by: usize, among: usize) -> usize {
+        const TAILS: [&str; 5] = ["0.0", "0.01", "0.1", "0.29", "0.49"];
+        let (op, params) = match self.rng.below(6) {
+            0 => ("cs_quantile", format!("2 {} {}.0", self.rng.pick(&["0.0", "0.07", "0.3", "0.5", "1.0"]),
+                                         self.rng.below(6))),
+            1 => ("cs_std", "1 1.0".into()),
+            2 => ("cs_winsorize", format!("2 {} {}", self.rng.pick(&TAILS), self.rng.pick(&TAILS))),
+            3 => ("cs_bucket", format!("1 {}.0", 2 + self.rng.below(4))),
+            _ => {
+                // up to 4 exposures, now and then the 16 the stack arrays hold
+                let p = if self.rng.below(8) == 0 { 16 } else { 1 + self.rng.below(4) };
+                let absorb = if self.rng.below(2) == 0 { self.any() } else { self.nan_const() };
+                let xs: Vec<String> = (0..p).map(|_| self.any().to_string()).collect();
+                let (kind, i, min) = (self.rng.below(6), self.rng.below(p), p + 1 + self.rng.below(2));
+                return self.push(format!("cs_reg {} {x} {by} {among} {absorb} {} 4 {kind}.0 {i}.0 {p}.0 {min}.0",
+                                         4 + p, xs.join(" ")));
+            }
+        };
+        self.push(format!("{op} 3 {x} {by} {among} {params}"))
+    }
 }
 
 /// A random valid program of `kind` (IR 7, IR 8 for a panel strategy, IR 9
-/// for a portfolio, IR 10 with a broker that has two exit slots, IR 11 with a portfolio on a tick grid, IR 12 or 13 with timeframes, IR 14 with design 0019's rolling ops, IR 15 with capacity brokers, IR 16 with margin and financing brokers, IR 19 with entry-orders brokers, IR 20 with design 0040's operators, IR 21 with percent-costs brokers, IR 22 with trade-management brokers, IR 29 with sizing brokers, IR 30 with a `trade` node, IR 31 with scaling brokers). Its inputs are numbered values, then a timestamp `t`; a
+/// for a portfolio, IR 10 with a broker that has two exit slots, IR 11 with a portfolio on a tick grid, IR 12 or 13 with timeframes, IR 14 with design 0019's rolling ops, IR 15 with capacity brokers, IR 16 with margin and financing brokers, IR 19 with entry-orders brokers, IR 20 with design 0040's operators, IR 21 with percent-costs brokers, IR 22 with trade-management brokers, IR 29 with sizing brokers, IR 30 with a `trade` node, IR 31 with scaling brokers, IR 32 with design 0024's cross-sectional ops). Its inputs are numbered values, then a timestamp `t`; a
 /// strategy's and a portfolio's are `open`, `high`, `low`, `close`, then `t`.
 pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let capacity = matches!(kind, Kind::Capacity | Kind::PanelCapacity);
@@ -1071,7 +1101,7 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
                                | Kind::PanelRolling | Kind::PanelCapacity | Kind::PanelMargin | Kind::PanelEntryOrders
                                | Kind::PanelOperators | Kind::PanelPercentCosts | Kind::PanelManagement
                                | Kind::PanelCostSeries | Kind::PanelSizing | Kind::PanelTradeState
-                               | Kind::PanelScaling);
+                               | Kind::PanelScaling | Kind::PanelResearch);
     let rolling = matches!(kind, Kind::Rolling | Kind::PanelRolling);
     // percent costs with design 0040's operators now and then: both in one IR 21 program
     let operators = matches!(kind, Kind::Operators | Kind::PanelOperators) || percent;
@@ -1080,6 +1110,7 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let n_values = if strategy { 4 } else { 1 + rng.below(3) };
     let mut g = Gen { rng, lines: Vec::new(), n: 0, time_node: n_values, panel, two_exits: false, ticked: false, tf,
                       fresh: false, tables: Vec::new(), n_tables: 0, node_line: Vec::new(), rolling, operators,
+                      research: kind == Kind::PanelResearch,
                       capacity, margin, entry_orders, percent, management, series, account, sizing, scaling, trade: None };
     for c in 0..=n_values {
         g.push(format!("input 0 1 {c}.0"));
@@ -1132,6 +1163,7 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         outs
     };
     let version = match kind {
+        Kind::PanelResearch => 32,
         Kind::Scaling | Kind::PanelScaling => 31,
         Kind::TradeState | Kind::PanelTradeState => 30,
         Kind::Sizing | Kind::PanelSizing => 29,

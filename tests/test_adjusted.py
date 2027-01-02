@@ -309,6 +309,7 @@ class Compatibility(unittest.TestCase):
         account += [f"explain_W0{c}" for c in (240, 241, 242, 964, 965, 966, 967, 968, 969)]
         account += ["explain_W0977"]  # design 0030's phase 2, merged since: a score's interval assumes independence
         account += ["explain_" + c for c in ("W0108", "W0109", "W0110", "W0978", "W0979", "W0981", "W0982")]  # design 0030: training sets
+        account += [f"explain_W0{c}" for c in (226, 227, 228, 229, 921, 922)]  # design 0024: cross-sectional research
         account += ["explain_W0923", "explain_W0924"]  # design 0026's fragility report (phase 1)
         account += ["explain_W0243"]  # design 0038's phase 3: a chain that disagrees with the program's table
         account += ["explain_W0980"]  # LUC-165: an old exchange_calendars closes the CME day late

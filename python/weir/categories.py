@@ -1,8 +1,8 @@
 """Where a ``Category``'s number can reach a result, and what a run's label columns must then be.
 
 A backtest numbers text labels itself, so the number of a label means nothing, and numbered in sorted order over the
-whole history it depends on rows still to come. Grouping (``by=``) only asks which rows are equal, so it takes any
-column. Three uses need more, and :func:`uses` finds them in the compiled program:
+whole history it depends on rows still to come. Grouping (``by=``, ``absorb=``) only asks which rows are
+equal, so it takes any column. Three uses need more, and :func:`uses` finds them in the compiled program:
 
 * a comparison with a number (``sector == 3``), or a ``Category`` returned as an output: the number itself reaches the
   result, so the column must hold whole-number codes;
@@ -67,8 +67,10 @@ def uses(signal) -> Uses:
                 if other.op == "const" and math.isnan(other.params[0]):
                     continue  # never equal, whatever the number
                 exposed.setdefault(args[0][1], "compares it with a number")
-            elif n.op in CS_OPS and all(j == 1 for j, _ in args):
-                continue  # `by=`
+            elif n.op in CS_OPS and all(j == 1 or (j == 3 and n.op == "cs_reg") for j, _ in args):
+                continue  # `by=`, and a regression's `absorb=`
+            elif n.op == "isnan":
+                continue  # whether it is there, which a regression's member count asks of its `absorb=`
             else:
                 for _, src in args:
                     exposed.setdefault(src, f"reads its number (in `{n.op}`)")

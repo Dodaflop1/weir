@@ -553,6 +553,7 @@ def alone(prog, dated: bool) -> Finding | None:
     sleeves = getattr(prog, "sleeves", None) or 1
     if op is None and sleeves < 2:
         return None
+    op = op and (prog.ir.cs_name or op)  # what the user called: `cs_bucket` counts its groups first
     why = (f"compares instruments (`{op}`), but the data is one instrument's, so it was only compared with itself"
            if op is not None else
            f"has sleeves={sleeves}, but the data is one instrument's, so only 1 of the {sleeves} sleeves is used")
