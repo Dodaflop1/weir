@@ -172,14 +172,17 @@ def resampled(s, freq, how, origin=None):
     ``stats``).
 
     ``origin``, a naive UTC time: where bins that pandas counts from the data's first day count from instead (hours and
-    shorter, and days: with a time zone, from its local day), so a part of the data has the periods of the whole
-    (design 0027)."""
+    shorter, days, and several weeks, months or other calendar units: with a time zone, from its local day), so a part
+    of the data has the periods of the whole (design 0027)."""
     import pandas as pd
     if origin is not None:
         step = pd.tseries.frequencies.to_offset(freq)
         day, tz = isinstance(step, pd.offsets.Day), s.index.tz
-        if (day and step.n == 1 and tz is not None) or not isinstance(step, (pd.offsets.Tick, pd.offsets.Day)):
+        calendar = not isinstance(step, (pd.offsets.Tick, pd.offsets.Day))
+        if step.n == 1 and (calendar or day and tz is not None):
             origin = None  # on the calendar: the same wherever the data starts
+        elif calendar:
+            return _from_first(s, step, freq, how, origin)
         elif day and tz is not None:
             return _local_days(s, step.n, how, origin)
         elif tz is not None:  # by the clock
@@ -201,6 +204,32 @@ def resampled(s, freq, how, origin=None):
     local = pd.DatetimeIndex(np.maximum.accumulate(s.index.tz_localize(None).to_numpy()), name=s.index.name)
     out = getattr(s.set_axis(local).resample(freq), how)()
     return out.set_axis(_day_start(out.index, tz))
+
+
+def _from_first(s, step, freq, how, origin):
+    """``resampled`` in bins of several calendar units (``"2W"``, ``"3ME"``), which pandas counts from the first row's
+    day: the bins it makes of data that starts on ``origin``'s day, from the first one with a row in ``s``."""
+    import pandas as pd
+    tz = s.index.tz
+
+    def row(day):  # an empty row, for pandas to count from
+        at = _day_start(day, tz) if tz is not None else day
+        return s.index.insert(0, at.as_unit(s.index.unit))
+
+    def local(t):
+        return (t if tz is None else t.tz_localize(None)).normalize()
+    first = local(s.index.min())
+    start = local(origin if tz is None else origin.tz_localize("UTC").tz_convert(tz))
+    if first == start:
+        return resampled(s, freq, how)
+    if first < start:  # rows that came later, at the front: whole steps back from the first bin's edge
+        start = local(resampled(pd.Series(0.0, index=row(start)[:1]), freq, "count").index[0])
+        while start > first:
+            start = (start - step).normalize()
+    index = row(start)
+    there = resampled(pd.Series(np.r_[np.nan, np.zeros(len(s))], index=index), freq, "count").to_numpy() > 0
+    out = resampled(pd.Series(np.r_[np.nan, s.to_numpy(dtype=np.float64)], index=index, name=s.name), freq, how)
+    return out.iloc[int(np.argmax(there)):]
 
 
 def _local_days(s, n, how, origin):
