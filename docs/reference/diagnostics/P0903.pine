@@ -1,0 +1,5 @@
+// Twice the leverage.
+//@version=6
+strategy("Example", margin_long = 50)
+if ta.crossover(close, ta.sma(close, 20))
+    strategy.entry("Long", strategy.long)

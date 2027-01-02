@@ -1,0 +1,6 @@
+// The offset is a series: it changes from bar to bar.
+//@version=6
+strategy("Example")
+sinceLow = ta.barssince(low < low[1])
+if close > high[sinceLow]
+    strategy.entry("Long", strategy.long)

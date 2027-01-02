@@ -3,8 +3,9 @@
 Four parts of the site are written from the code each time it is built, and
 are not committed, so they can't go stale:
 
-* **Diagnostics:** one page per code in ``weir.diagnostics.EXPLANATIONS`` and,
-  for ``weir lint`` (design 0029), in ``weir.lint.EXPLANATIONS``. The
+* **Diagnostics:** one page per code in ``weir.diagnostics.EXPLANATIONS``, for ``weir lint`` (design 0029) in
+  ``weir.lint.EXPLANATIONS``, and for the Pine importer's ``P`` codes in
+  ``weir.pine.diagnostics.EXPLANATIONS`` (their examples are scripts, ``<code>.pine``). The
   page holds the explanation verbatim (the text ``weir explain`` prints) and an
   example: the file ``docs/reference/diagnostics/<code>.py``, run as the site
   is built, with the report it produced. An example must raise ``WeirError``
@@ -58,6 +59,7 @@ CLI_PAGE = "reference/command-line.md"
 DIAGNOSTICS_DIR = "reference/diagnostics"
 
 RETIRED = "No longer raised"
+EXAMPLE_FILE = re.compile(r"[WL]\d{4}\.py|P\d{4}\.pine")
 
 # Live codes that have no example yet, each with the reason. Empty when every code has one.
 NO_EXAMPLE: dict[str, str] = {
@@ -74,6 +76,13 @@ FAMILIES = [
     ("W05", "Saving and sweeping"),
     ("W09", "Warnings"),
     ("L01", "`weir lint`, lookahead in pandas code"),
+    ("P00", "Importing Pine Script: the source"),
+    ("P01", "Importing Pine Script: the language"),
+    ("P02", "Importing Pine Script: lookahead"),
+    ("P03", "Importing Pine Script: orders and the position"),
+    ("P04", "Importing Pine Script: requests and timeframes"),
+    ("P05", "Importing Pine Script: facts about the market"),
+    ("P09", "Importing Pine Script: warnings"),
 ]
 
 # The operator reference's groups, in page order: (title, intro, names). Every
@@ -124,7 +133,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
     ("Errors and snapshots", "",
      ["WeirError", "WeirWarning", "EngineWarning", "explain_error", "SnapshotError", "WrongProgramError",
       "WrongKindError", "UnsupportedVersionError", "CorruptSnapshotError", "TruncatedSnapshotError"]),
-    ("Submodules", "Imported with the package: `from weir import ta`.", ["ta", "margin", "actions", "labels", "ml"]),
+    ("Submodules", "Imported with the package: `from weir import ta`.", ["ta", "margin", "actions", "labels", "ml", "pine"]),
 ]
 
 PROVISIONAL = "**Provisional.** "   # how a provisional submodule's intro starts
@@ -138,6 +147,7 @@ SUBMODULES: list[tuple[str, str, list[str] | None]] = [
       "loguniform"]),
     ("factor", "What each quantile bucket of a signal earned, outside `@signal`.", None),
     ("ta", "TradingView-style indicators.", None),
+    ("pine", "Strategies written in Pine Script, imported as Weir source. See [the guide](../guides/pine-import.md).", None),
     ("margin", "Perpetual funding as a column of the bars.", ["funding_per_bar"]),
     ("actions", "Splits, dividends and rolls for adjusted prices.",
      ["events", "unadjust", "split_column", "cash_column", "from_factor"]),
@@ -618,15 +628,38 @@ def run_example(path: str, code: str) -> tuple[str, str]:
     return "warning", f"{where}{w.category.__name__}: {w.message}"
 
 
+def script_options(source: str) -> dict:
+    line = re.search(r"^// options: (.*)$", source, re.MULTILINE)
+    words = line.group(1).split() if line else []
+    return {k.removeprefix("--"): v for k, v in zip(words[::2], words[1::2])}
+
+
+def run_script(path: str, code: str) -> tuple[str, str]:
+    """``run_example`` for a Pine script: the importer's report, which must hold exactly ``code``. A line
+    ``// options: --bar 1h --calendar 24/7`` gives the options it is imported with."""
+    import_weir()
+    from weir import pine
+
+    name = os.path.basename(path)
+    with open(path, encoding="utf-8") as f:
+        source = f.read()
+    t = pine.translate(source, name=name, **script_options(source))
+    got = sorted({d.code for d in t.diagnostics})
+    if got != [code]:
+        raise ExampleError(f"{name} gave {', '.join(got) or 'no diagnostic'}, not {code}")
+    return "warning" if t.ok else "error", t.report()
+
+
 def example_path(code: str, examples_dir: str = EXAMPLES) -> str:
-    return os.path.join(examples_dir, f"{code}.py")
+    return os.path.join(examples_dir, f"{code}.pine" if code.startswith("P") else f"{code}.py")
 
 
 def all_explanations() -> dict:
-    """The compiler's and the linter's."""
+    """The compiler's, the linter's and the Pine importer's."""
     import_weir()
     from weir import diagnostics, lint
-    return {**diagnostics.EXPLANATIONS, **lint.EXPLANATIONS}
+    from weir.pine.diagnostics import EXPLANATIONS as PINE
+    return {**diagnostics.EXPLANATIONS, **lint.EXPLANATIONS, **PINE}
 
 
 def is_retired(explanation: str) -> bool:
@@ -640,17 +673,17 @@ def family_of(code: str) -> str:
 def check_examples(explanations: dict, examples_dir: str = EXAMPLES, no_example: dict | None = None) -> None:
     """Every live code has an example or a reason; every example and reason names a code."""
     no_example = NO_EXAMPLE if no_example is None else no_example
-    files = {f[:-3] for f in os.listdir(examples_dir) if re.fullmatch(r"[WL]\d{4}\.py", f)}
+    files = {os.path.splitext(f)[0] for f in os.listdir(examples_dir) if EXAMPLE_FILE.fullmatch(f)}
     problems = []
     for code, text in sorted(explanations.items()):
         if is_retired(text):
             continue
         if code not in files and code not in no_example:
-            problems.append(f"{code} has no example: add docs/reference/diagnostics/{code}.py")
+            problems.append(f"{code} has no example: add docs/reference/diagnostics/{os.path.basename(example_path(code))}")
         if code in files and code in no_example:
             problems.append(f"{code} has an example and a NO_EXAMPLE reason: remove the reason")
     for code in sorted((files | set(no_example)) - set(explanations)):
-        problems.append(f"{code} has an example or a reason but no explanation in weir.diagnostics or weir.lint")
+        problems.append(f"{code} has an example or a reason but no explanation in weir.diagnostics, weir.lint or weir.pine.diagnostics")
     if problems:
         raise ValueError("the diagnostics reference: " + "; ".join(problems))
 
@@ -664,8 +697,10 @@ def diagnostic_page(code: str, explanation: str, example: tuple[str, str, str] |
            explanation_markdown(explanation), ""]
     if example is not None:
         source, kind, report = example
-        out += ["## Example", "", "```python", source.rstrip("\n"), "```", "",
-                {"error": "fails to compile with:", "check": "raises:", "lint": "`weir lint` reports:"}.get(kind, "warns:"), "",
+        pine = code.startswith("P")
+        out += ["## Example", "", "```pine" if pine else "```python", source.rstrip("\n"), "```", "",
+                {"error": "is refused with:" if pine else "fails to compile with:", "check": "raises:",
+                 "lint": "`weir lint` reports:"}.get(kind, "is imported with a warning:" if pine else "warns:"), "",
                 "```text", report, "```", ""]
     elif no_example:
         out += ["## Example", "", f"None yet: {no_example}", ""]
@@ -676,7 +711,7 @@ def diagnostics_index(explanations: dict) -> str:
     out = ["# Diagnostics", "",
            "Every code Weir reports, with the explanation `weir explain` prints and a small program that "
            "produces it. Errors stop a signal compiling; warnings (`W09`, and a few others) are raised while "
-           "it runs; `L` codes come from `weir lint`, which reads pandas code. Generated from the code when the site is built; an address such as "
+           "it runs; `L` codes come from `weir lint`, which reads pandas code, and `P` codes from [importing a Pine Script strategy](../../guides/pine-import.md). Generated from the code when the site is built; an address such as "
            "`diagnostics/W0101/` is permanent.", ""]
     for prefix, name in FAMILIES:
         codes = [c for c in sorted(explanations) if c.startswith(prefix)]
@@ -713,16 +748,16 @@ def write_if_changed(path: str, text: str) -> None:
 def generate(site_dir: str = SITE, examples_dir: str = EXAMPLES) -> list[str]:
     """Write every generated page under ``site_dir``; return their paths relative to it."""
     weir = import_weir()
-    EXPLANATIONS = all_explanations()
+    explanations = all_explanations()
     os.environ.setdefault("NO_COLOR", "1")
-    check_examples(EXPLANATIONS, examples_dir)
+    check_examples(explanations, examples_dir)
     written = {OPERATORS_PAGE: operators_page(weir), SUBMODULES_PAGE: submodules_page(weir), CLI_PAGE: cli_page(),
-               f"{DIAGNOSTICS_DIR}/index.md": diagnostics_index(EXPLANATIONS)}
-    for code, text in sorted(EXPLANATIONS.items()):
+               f"{DIAGNOSTICS_DIR}/index.md": diagnostics_index(explanations)}
+    for code, text in sorted(explanations.items()):
         example = None
         path = example_path(code, examples_dir)
         if os.path.exists(path):
-            kind, report = run_example(path, code)
+            kind, report = (run_script if code.startswith("P") else run_example)(path, code)
             with open(path, encoding="utf-8") as f:
                 example = (f.read(), kind, report)
         written[f"{DIAGNOSTICS_DIR}/{code}.md"] = diagnostic_page(code, text, example, NO_EXAMPLE.get(code))
@@ -755,11 +790,11 @@ def main(argv=None) -> int:
         print(f"the Rust engine is required (WEIR_REQUIRE_RUST=1), but Weir runs on {weir.engine()}",
               file=sys.stderr)
         return 1
-    codes = args.codes or sorted(f[:-3] for f in os.listdir(EXAMPLES) if re.fullmatch(r"[WL]\d{4}\.py", f))
+    codes = args.codes or sorted(os.path.splitext(f)[0] for f in os.listdir(EXAMPLES) if EXAMPLE_FILE.fullmatch(f))
     failed = 0
     for code in codes:
         try:
-            kind, report = run_example(example_path(code), code)
+            kind, report = (run_script if code.startswith("P") else run_example)(example_path(code), code)
             print(f"== {code} ({kind})\n{report}\n")
         except (ExampleError, FileNotFoundError) as e:
             failed += 1

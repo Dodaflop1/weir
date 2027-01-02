@@ -1,0 +1,19 @@
+//@version=6
+strategy("Conditions that change", overlay=true)
+var bool armed = false
+var int step = 0
+if close > close[2]
+    armed := not armed
+if armed
+    armed := close > open
+    step := step + 1
+    if step > 3
+        step := armed ? 0 : 1
+    step := step[1] == 2 ? step + 1 : step
+rising = armed
+if rising
+    armed := step != 2
+    if armed
+        strategy.entry("L", strategy.long)
+if step == 3 or close < low[3]
+    strategy.close("L")

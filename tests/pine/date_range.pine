@@ -1,0 +1,11 @@
+//@version=5
+strategy("Dates", overlay=true)
+from = input.time(timestamp("2020-01-01T00:00:00"), "From")
+till = input.time(timestamp("2099-01-01T00:00:00"), "To")
+inRange = time >= from and time <= till
+go = ta.crossover(ta.sma(close, 4), ta.sma(close, 9))
+stopIt = ta.crossunder(ta.sma(close, 4), ta.sma(close, 9))
+if go and inRange and bar_index > 20
+    strategy.entry("L", strategy.long)
+if stopIt
+    strategy.close("L")

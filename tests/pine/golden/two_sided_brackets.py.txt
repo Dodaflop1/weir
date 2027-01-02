@@ -1,0 +1,29 @@
+# Imported by `weir import-pine` 1 from two_sided_brackets.pine
+# (Pine v6, sha256 3f5f448525bdfcb0e3c274730c4ea3c4430877962945bff3b7636c0dcc54bb2b).
+# Options: none.
+# Translated: 9 of 9 statements that reach an order; 0 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 64cdcf7846f5f235483b958ba149ea0d77ad8991ad905c907ecf4bfb5e02ce36
+from weir import Costs, Orders, Price, lag, rolling_max, rolling_min, strategy, units, where
+from weir.pine import known
+
+SIZE = units(1)  # TradingView's default: 1 unit
+COSTS = Costs()  # TradingView's default: none
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make():
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def fixed_brackets(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        hh = lag(rolling_max(high, 6), 1)  # pine:3
+        ll = lag(rolling_min(low, 6), 1)  # pine:4
+        enter_short = close < ll  # pine:12
+        return Orders(entry=where(known(enter_short), -1.0, where(known(close > hh), 1.0, 0.0)),  # pine:6, 9, 12
+                      when_in_position="ignore",
+                      stop=where(known(enter_short), hh, ll),  # pine:10, 12-13
+                      target=where(known(enter_short), close - 1.5 * (hh - close), close + 1.5 * (close - ll)),
+                      frozen=True,
+                      exits_on_fill_bar=True)
+
+    return fixed_brackets

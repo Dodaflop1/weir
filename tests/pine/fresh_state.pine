@@ -1,0 +1,14 @@
+//@version=6
+strategy("Set anew", overlay=true)
+var float scale = 1
+var bool calm = true
+var int side = 0
+go = close > open * scale and calm
+if true
+    side := close > open ? 1 : -1
+scale := close > open ? 1.01 : 0.99
+calm := high - low < 4
+if go and side[1] == 1
+    strategy.entry("L", strategy.long)
+if side == -1 and not calm
+    strategy.close("L")

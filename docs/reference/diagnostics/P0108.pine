@@ -1,0 +1,5 @@
+// A price is never larger or smaller than a volume.
+//@version=6
+strategy("Example")
+if close > volume
+    strategy.entry("Long", strategy.long)

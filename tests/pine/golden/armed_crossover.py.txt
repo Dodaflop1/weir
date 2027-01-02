@@ -1,0 +1,44 @@
+# Imported by `weir import-pine` 1 from armed_crossover.pine
+# (Pine v6, sha256 0e0a5b97a0aa65acbe447fa92d345056034b0d7e04f8605b6b330cd0ca01b043).
+# Options: none.
+# Translated: 10 of 10 statements that reach an order; 3 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 30bfb64b9da1c3c7aad67fd70082112534580f01eeea51871fc98a18a800bbde
+from weir import Bool, Costs, Orders, Price, crossover, crossunder, percent_of_equity, scan, strategy, ta, where
+from weir.pine import known
+
+SIZE = percent_of_equity(10)  # default_qty_type, default_qty_value
+COSTS = Costs(commission_pct=0.05)  # commission_type, commission_value, slippage
+CAPITAL = 10000.0  # initial_capital
+
+
+def make(fastLen=20, slowLen=50, riskAtr=2.0):
+    # fastLen: Fast EMA
+    # slowLen: Slow EMA
+    # riskAtr: Stop, in ATRs
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def armed_crossover(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        fast = ta.ema(close, fastLen)  # pine:9
+        slow = ta.ema(close, slowLen)  # pine:10
+        atr = ta.atr(high, low, close, 14)  # pine:11
+        when = known(ta.rsi(close, 14) < 30.0)  # pine:14
+        when_2 = known(crossover(fast, slow))  # pine:16
+
+        def step_armed(armed_prev, _goLong):  # pine:13, 15-16, 18
+            armed = armed_prev  # pine:13
+            armed = where(when, True, armed)  # pine:14-15
+            goLong = when_2 & armed  # pine:16
+            armed = where(goLong, False, armed)  # pine:17-18
+            return armed, goLong
+
+        _, goLong = scan((False, False), step_armed, unit=(Bool, Bool))
+        return Orders(entry=where(goLong, 1.0, 0.0),  # pine:20-21
+                      when_in_position="ignore",
+                      exit=known(crossunder(fast, slow)),  # pine:23
+                      stop=close - riskAtr * atr,  # pine:22
+                      target=close + 2 * riskAtr * atr,
+                      frozen=True,
+                      exits_on_fill_bar=True)
+
+    return armed_crossover

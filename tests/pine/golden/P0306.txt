@@ -1,0 +1,9 @@
+error[P0306]: an exit at a distance in ticks
+ --> P0306.pine:6:40
+  |
+6 | strategy.exit("Exit", "Long", profit = 100, loss = 50)
+  |                                        ^^^ `profit`
+  |
+
+weir: import refused (1 error). 1 of 2 statements that reach an order translate; 0 display statements dropped.
+      `weir explain P0306` says more. `--partial` writes the part that translates.

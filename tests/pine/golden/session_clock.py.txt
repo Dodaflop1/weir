@@ -1,0 +1,26 @@
+# Imported by `weir import-pine` 1 from session_clock.pine
+# (Pine v6, sha256 9d608b4eaa8f644a8f4990276b64713e15472be75f65c205d4d7326a23ea05f4).
+# Options: --tick 0.25, --tz America/New_York.
+# Translated: 4 of 4 statements that reach an order; 0 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 7f8461f984bc9de76e1f3999d0a5871517aba3de6047c91dd1c02dc6a394bcd5
+from weir import Costs, Orders, Price, Time, hour, minute, strategy, units, weekday, where
+from weir.pine import known
+
+TICK = 0.25  # --tick
+SIZE = units(1)  # TradingView's default: 1 unit
+COSTS = Costs(slippage=2 * TICK)  # commission_type, commission_value, slippage
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make():
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def clock(t: Time, open: Price, high: Price, low: Price, close: Price) -> Orders:
+        early = (hour(t, "America/New_York") == 9.0) & (minute(t, "America/New_York") == 30.0) & (where(weekday(t, "America/New_York") == 6.0, 1.0, weekday(t, "America/New_York") + 2.0) != 6.0)  # pine:3
+        late = (hour(t, "America/New_York") == 15.0) & (minute(t, "America/New_York") == 45.0)  # pine:4
+        return Orders(entry=where(known(early & (close > open)), 1.0, 0.0),  # pine:5-6
+                      when_in_position="ignore",
+                      exit_on_close=known(late) | known(hour(t, "UTC") == 23.0))  # pine:7
+
+    return clock

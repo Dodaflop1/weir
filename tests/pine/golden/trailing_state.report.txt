@@ -1,0 +1,16 @@
+warning[P0905]: a buy and a sell can come on the same bar
+  --> trailing_state.pine:22:5
+   |
+22 |     strategy.entry("S", strategy.short)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ wins over the entry at line 20
+   |
+
+warning[P0904]: the input `useHa` is fixed at its default
+ --> trailing_state.pine:5:1
+  |
+5 | useHa = input(false, "Heikin Ashi")
+  | ^^^^^ chooses the code at line 7
+  |
+  = help: to translate another choice, change the default in the script and import it again
+
+weir: imported. 10 of 10 statements that reach an order translate; 5 display statements dropped.

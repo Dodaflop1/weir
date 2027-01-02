@@ -1,0 +1,9 @@
+warning[P0903]: v6 asks for 100% margin by default: TradingView cuts or refuses what the account can't cover, Weir doesn't
+ --> session_clock.pine:2:1
+  |
+2 | strategy("Clock", overlay=true, slippage=2)
+  | ^^^^^^^^ sets no margin
+  |
+  = help: add `margin_long = 0, margin_short = 0` to compare the two without it
+
+weir: imported. 4 of 4 statements that reach an order translate; 0 display statements dropped.

@@ -1,0 +1,5 @@
+// Fills are looked up in shorter bars.
+//@version=6
+strategy("Example", margin_long = 0, margin_short = 0, use_bar_magnifier = true)
+if ta.crossover(close, ta.sma(close, 20))
+    strategy.entry("Long", strategy.long)

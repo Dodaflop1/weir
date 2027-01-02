@@ -1,0 +1,5 @@
+// Orders fill at the close that decided them.
+//@version=6
+strategy("Example", process_orders_on_close = true)
+if ta.crossover(close, ta.sma(close, 20))
+    strategy.entry("Long", strategy.long)

@@ -1,0 +1,28 @@
+//@version=6
+strategy("Armed crossover", overlay = true, initial_capital = 10000, default_qty_type = strategy.percent_of_equity,
+     default_qty_value = 10, commission_type = strategy.commission.percent, commission_value = 0.05)
+
+fastLen = input.int(20, "Fast EMA")
+slowLen = input.int(50, "Slow EMA")
+riskAtr = input.float(2.0, "Stop, in ATRs")
+
+fast = ta.ema(close, fastLen)
+slow = ta.ema(close, slowLen)
+atr  = ta.atr(14)
+
+var bool armed = false                       // armed by an oversold RSI, used up by the next entry
+if ta.rsi(close, 14) < 30
+    armed := true
+goLong = ta.crossover(fast, slow) and armed
+if goLong
+    armed := false
+
+if goLong and strategy.position_size == 0
+    strategy.entry("L", strategy.long)
+    strategy.exit("X", "L", stop = close - riskAtr * atr, limit = close + 2 * riskAtr * atr)
+if ta.crossunder(fast, slow)
+    strategy.close("L")
+
+plot(fast, "Fast", color.teal)
+plot(slow, "Slow", color.orange)
+bgcolor(armed ? color.new(color.green, 90) : na)

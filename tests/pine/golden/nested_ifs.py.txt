@@ -1,0 +1,38 @@
+# Imported by `weir import-pine` 1 from nested_ifs.pine
+# (Pine v5, sha256 5bf05a26301eb7dd2378216fc77205d53b4e5358cbb297ed50a9514990785146).
+# Options: none.
+# Translated: 13 of 13 statements that reach an order; 2 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 c8e4a9cdde867a7ee5a00546f48277618cd60e3ba3a9cd0fec41fa15ea0db91c
+from weir import Costs, Orders, Price, fillna, lag, strategy, units, valuewhen, where
+from weir.pine import known
+
+NAN = float("nan")
+SIZE = units(1)  # TradingView's default: 1 unit
+COSTS = Costs()  # TradingView's default: none
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make():
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def regimes(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        trend = 0.0  # pine:3
+        strength = 0.0  # pine:4
+        cond = known(close > lag(close, 5))  # pine:5
+        trend = where(cond, 1.0, trend)  # pine:5-6
+        cond_2 = known(close > lag(close, 10))  # pine:7
+        strength = where(cond & cond_2, (close - lag(close, 10)) / close * 100.0, strength)  # pine:5, 7-8
+        trend = where(cond & cond_2, where(known(strength > 2.0), 2.0, trend), trend)  # pine:5, 7, 9
+        strength = where(cond & ~cond_2, 0.5, strength)  # pine:5, 7, 11
+        trend = where(~cond & known(open > close), -1.0, trend)  # pine:5, 13-14
+        strength = where(~cond, -trend, strength)  # pine:5, 15
+        size = NAN  # pine:16-19
+        cond_3 = trend > 1.0  # pine:16
+        size = where(cond_3, 10.0, size)  # pine:16-17
+        size = where(~cond_3 & (trend > 0.0), 5.0, size)  # pine:16, 18-19
+        return Orders(entry=where(known((size > 4.0) & ~known(strength > 3.0)), 1.0, 0.0),  # pine:23-24
+                      when_in_position="ignore",
+                      exit=(trend < 0.0) & (fillna(valuewhen(known(close > open), strength), 0.0) < 1.0))  # pine:25
+
+    return regimes

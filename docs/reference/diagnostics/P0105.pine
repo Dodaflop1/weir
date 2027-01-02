@@ -1,0 +1,6 @@
+// A condition on text.
+//@version=6
+strategy("Example")
+day = str.format_time(time, "EEEE")
+if day == "Monday"
+    strategy.entry("Long", strategy.long)

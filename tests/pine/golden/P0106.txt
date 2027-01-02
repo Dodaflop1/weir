@@ -1,0 +1,11 @@
+error[P0106]: the function `runLength` keeps a `var` of its own
+ --> P0106.pine:5:5
+  |
+5 |     var count = 0
+  |     ^^^^^^^^^^^^^ `count` lives from bar to bar
+  |
+  = help: declare it outside the function
+  = note: 3 more statements depend on this one (lines 6, 8-9) and are refused with it
+
+weir: import refused (1 error). 0 of 3 statements that reach an order translate; 1 display statements dropped.
+      `weir explain P0106` says more. `--partial` writes the part that translates.

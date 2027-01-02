@@ -1,0 +1,9 @@
+// Counting the bars since the fill.
+//@version=6
+strategy("Example")
+if ta.crossover(close, ta.sma(close, 20))
+    strategy.entry("Long", strategy.long)
+inTrade = strategy.position_size > 0
+justFilled = inTrade and not inTrade[1]
+if ta.barssince(justFilled) == 10
+    strategy.close("Long")

@@ -1,0 +1,33 @@
+# Imported by `weir import-pine` 1 from functions.pine
+# (Pine v6, sha256 c1d8ca17673d7f03a0a68d13b6d1866afe33f73a158aaf64e1b155c7e029bb39).
+# Options: none.
+# Translated: 10 of 10 statements that reach an order; 3 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 5b444920c982e90d21fb903e3b5093700bf10adff038b3ca922383254f735479
+from weir import Costs, Orders, Price, crossover, crossunder, strategy, ta, units, where
+from weir.pine import known
+
+SIZE = units(1)  # TradingView's default: 1 unit
+COSTS = Costs(commission_per_order=1)  # commission_type, commission_value, slippage
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make(len_=9):
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def functions(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        m = ta.ema(close, len_)  # pine:8
+        d = ta.stdev(close, len_, True)  # pine:9
+        lo = m - d  # pine:12
+        hi = m + d
+        macdLine = ta.macd(close, 6, 13, 5)[0]  # pine:13
+        signalLine = ta.macd(close, 6, 13, 5)[1]
+        histLine = ta.macd(close, 6, 13, 5)[2]
+        wide = abs(hi - lo) > ta.sma(abs(hi - lo), 10)  # pine:14
+        longOk = (close > hi) & (macdLine > signalLine) & wide  # pine:16
+        shortOk = (close < lo) & (histLine < 0.0)  # pine:17
+        return Orders(entry=where(known(shortOk), -1.0, where(known(longOk), 1.0, 0.0)),  # pine:18-21
+                      when_in_position="ignore",
+                      exit=(known(crossover(close, ta.ema(close, len_))) | known(crossunder(close, ta.ema(close, len_)))))  # pine:6, 22
+
+    return functions

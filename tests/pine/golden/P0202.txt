@@ -1,0 +1,10 @@
+error[P0202]: `calc_on_order_fills` runs the script again inside the bar
+ --> P0202.pine:3:43
+  |
+3 | strategy("Example", calc_on_order_fills = true)
+  |                                           ^^^^
+  |
+  = help: this is Weir's W0101: the script can act on the rest of the bar
+
+weir: import refused (1 error). 1 of 1 statements that reach an order translate; 0 display statements dropped.
+      `weir explain P0202` says more.

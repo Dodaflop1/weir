@@ -30,7 +30,7 @@ from test_broker_dividends import ENGINES, quiet, same, swept, with_dividends  #
 from weir import (Orders, Price, Time, TrainingSet, Weights, lag, portfolio, rolling_mean, signal,  # noqa: E402
                   strategy, training_set, units, where)
 from weir import Category, Ratio, from_entry, leg  # noqa: E402
-from weir import fragility  # noqa: E402
+from weir import fragility, lint  # noqa: E402
 from weir.labels import fwd_return  # noqa: E402
 from weir.orders import Strategy  # noqa: E402
 from weir.reconcile import SimBroker, reconcile  # noqa: E402
@@ -740,6 +740,102 @@ class TrackedDatasets(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "bars.parquet is a tracked dataset"):
                         self.held().backtest(weir.read_parquet(path))
                     os.rename(at + ".away", at)
+
+
+class ImportedFromPine(unittest.TestCase):
+    """The importer (0033) with the broker of 0036, chunks (0032), the stresses (0026), and the linter (0029)."""
+
+    ENTRY = 'if ta.crossover(close, ta.sma(close, 20))\n    strategy.entry("L", strategy.long)\n'
+    CORPUS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pine")
+
+    def translate(self, body, settings="", **options):
+        from weir import pine
+        return pine.translate(f'//@version=6\nstrategy("T"{settings})\n{self.ENTRY}{body}\n', **options)
+
+    def corpus(self):
+        """Each script of the importer's own corpus that translates."""
+        from weir import pine
+        for name in sorted(f for f in os.listdir(self.CORPUS) if f.endswith(".pine")):
+            with open(os.path.join(self.CORPUS, name), encoding="utf-8") as f:
+                source = f.read()
+            for options in ({}, dict(bar="1h", tz="UTC"),
+                            dict(tick=0.01, point_value=1.0, bar="1h", tz="UTC", calendar="24/7")):
+                t = pine.translate(source, **options)
+                if t.ok:
+                    yield name, t
+                    break
+
+    @staticmethod
+    def hours(n=1500):
+        rng = np.random.default_rng(1)
+        c = 100.0 * np.exp(np.cumsum(rng.normal(size=n)) * 0.01)
+        o = np.r_[c[0], c[:-1]]
+        return pd.DataFrame({"open": o, "high": np.maximum(o, c) * 1.003, "low": np.minimum(o, c) * 0.997, "close": c,
+                             "volume": rng.integers(1, 1000, n) * 1.0},
+                            index=pd.date_range("2024-01-01", periods=n, freq="1h", tz="UTC"))
+
+    def test_what_the_broker_now_can_is_still_refused_never_dropped(self):
+        close, exits = 'if close < open\n    strategy.close("L"%s)', "if strategy.position_size > 0\n"
+        level = '    strategy.exit("%s", "L", limit = strategy.position_avg_price * %s%s)\n'
+        for body, settings, code in (
+                (close % "", ", pyramiding = 1", "P0302"),
+                (close % "", ', close_entries_rule = "ANY"', "P0302"),
+                (close % ", qty_percent = 50", "", "P0303"),
+                (close % ", qty = 1", "", "P0303"),
+                (exits + level % ("A", 1.02, ", qty_percent = 50"), "", "P0303"),
+                (exits + level % ("A", 1.02, ", qty_percent = 50") + level % ("B", 1.04, ""), "", "P0303"),
+                (exits + level % ("A", 1.02, "") + level % ("B", 1.04, ""), "", "P0307")):
+            with self.subTest(body=body, settings=settings):
+                t = self.translate(body, settings)
+                self.assertFalse(t.ok)
+                self.assertIn(code, [d.code for d in t.diagnostics])
+                # what is left out of a partial translation is named in the file; a setting leaves nothing
+                t = self.translate(body, settings, partial=True)
+                self.assertEqual(t.ok, not settings)
+                if t.ok:
+                    self.assertIn("# LEFT OUT: the order at line", t.source)
+        for body, settings in ((close % ", qty_percent = 100", ""), (close % "", ", pyramiding = 0")):
+            self.assertTrue(self.translate(body, settings).ok)
+
+    def test_the_explanations_name_what_weir_has(self):
+        for code, option in (("P0301", "trade: Trade"), ("P0302", "Orders(pyramiding=)"), ("P0303", "exit=part("),
+                             ("P0307", "target=[leg(")):
+            self.assertIn(option, weir.explain_error(code))
+            self.assertNotIn("can't read", weir.explain_error(code))
+        for body, code in (("n = strategy.position_size * 2\nif n > 3\n    strategy.close(\"L\")", "P0301"),
+                           ("if strategy.openprofit > 5\n    strategy.close(\"L\")", "P0301")):
+            said = str(self.translate(body))
+            self.assertIn(code, said)
+            self.assertNotIn("Weir's rules", said)
+        self.assertNotIn("P0302", lint.EXPLANATIONS)
+
+    def test_the_translations_in_chunks_and_under_a_stress(self):
+        df, traded, n = self.hours(), 0, 0
+        for name, t in self.corpus():
+            with self.subTest(name):
+                s, n = t.make(), n + 1
+                data = df.assign(t=df.index) if "t" in dict(s.inputs) else df
+                for engine in ENGINES:
+                    tc.compare(self, s, data, random.Random(name), engine, freqs=("B",))
+                    traded += len(quiet(s.backtest, data, engine=engine).trades)
+                late = s._stressed(delay=3)
+                a, b = (quiet(late.backtest, data, engine=e) for e in ("rust", "python"))
+                pd.testing.assert_frame_equal(a.trades, b.trades, check_exact=True)
+                pd.testing.assert_frame_equal(a.bars, b.bars, check_exact=True)
+        self.assertGreaterEqual(n, 23)
+        self.assertGreater(traded, 200)
+
+    def test_the_translations_are_clean_and_break_no_order_check(self):
+        df, n = self.hours(), 0
+        for name, t in self.corpus():
+            with self.subTest(name):
+                n += 1
+                self.assertEqual([str(f) for f in lint.lint_source(t.source, name + ".py")], [])
+                s = t.make()
+                data = df.assign(t=df.index) if "t" in dict(s.inputs) else df
+                _, said = tc.told(s.backtest, data)
+                self.assertEqual([w for w in said if w[:5] in ("W0949", "W0957", "W0952", "W0956")], [])
+        self.assertGreaterEqual(n, 23)
 
 
 if __name__ == "__main__":
