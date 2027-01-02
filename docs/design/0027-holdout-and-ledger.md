@@ -409,7 +409,7 @@ Built as designed, in `python/weir/ledger.py`. §7.1's tests are in `tests/test_
 **Where 0.9.0's corrections met this design**
 
 - **Times.** A file's times have one fingerprint and one holdout boundary, whatever type holds them: timestamps, Arrow timestamps, Python dates or periods, in the index or in a column (`clock.time_index`). A panel indexed by instrument, then time is refused, as a backtest refuses it.
-- **Periods** are made by `relative.resampled`, clock changes included. Bins shorter than a day, and bins of several days, count from the dataset's first day (the local one, if its times have a zone), so the periods of a view and of an unlocked holdout are the dataset's.
+- **Periods** are made by `relative.resampled`, clock changes included. Bins shorter than a day, and bins of several days, weeks, months or other calendar units, count from the dataset's first day (the local one, if its times have a zone), so the periods of a view and of an unlocked holdout are the dataset's. That day is fixed when tracking starts: older rows added later join its first period or get periods before it. Business hours (`"bh"`) are refused, because their bins begin where the rows do.
 - **Ties.** `ds.ledger.stats()` picks the first of the trials that only rounding tells apart. `sw.report()` judges the setting `sw.best()` picks, on the dataset's periods, instead of the sweep's highest ledger figure.
 - **Too few blocks.** Below ten blocks, `p_max_ledger`, `n_eff_ledger` and `dsr_eff_ledger` are NaN with W0977. Each line records its run's block.
 - **The unlock's statistics.** An account that was ruined before the holdout is ruined in it, even if its equity is above zero again. One with no price before the holdout opens it with its capital.

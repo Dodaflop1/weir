@@ -1339,10 +1339,17 @@ def _declare(store, name, rows, freq, periods, block, who, start=None) -> dict:
 
     if freq is not None:
         try:
-            pd.tseries.frequencies.to_offset(freq)
+            off = pd.tseries.frequencies.to_offset(freq)
         except ValueError:
-            raise ValueError(f"freq= must be a pandas frequency such as \"D\", as stats() takes it, or None, not "
-                             f"{freq!r}") from None
+            off = None
+            with contextlib.suppress(ValueError, AttributeError):  # "BH", which pandas 3 doesn't know
+                off = pd.tseries.frequencies.to_offset(freq.lower())
+            if not isinstance(off, pd.offsets.BusinessHour):
+                raise ValueError(f"freq= must be a pandas frequency such as \"D\", as stats() takes it, or None, not "
+                                 f"{freq!r}") from None
+        if isinstance(off, pd.offsets.BusinessHour):  # its bins begin where the rows do, whatever they count from
+            raise ValueError(f"freq={freq!r} counts business hours, and those periods would differ between the data "
+                             "and a part of it. Use hours (\"h\") or business days (\"B\")")
         if not isinstance(freq, str):
             raise TypeError(f"freq= must be a string such as \"D\", not {freq!r}")
     for what, v in (("periods", periods), ("block", block)):
@@ -2610,7 +2617,7 @@ class _Recorder:
         same = freq == self.grid.freq and not ds._rows.untimed and (cut is None or ds._rows.last < cut)
         if same and freq:
             off = pd.tseries.frequencies.to_offset(freq)
-            anchored = isinstance(off, (pd.offsets.Tick, pd.offsets.Day))
+            anchored = off.n != 1 or isinstance(off, (pd.offsets.Tick, pd.offsets.Day))
             same = not anchored or _start_of_day(ds._rows.first, _zone(ds._rows)) == self.grid.origin
         return None if same else self.grid
 

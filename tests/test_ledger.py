@@ -4,6 +4,7 @@ maxima against the joint draws, the statistics against a plain reference, the fi
 Everything runs on synthetic data in temporary directories, with sockets disabled: nothing leaves the machine."""
 
 import contextlib
+import datetime as dt
 import hashlib
 import io
 import json
@@ -11,6 +12,7 @@ import math
 import multiprocessing
 import os
 import pickle
+import re
 import shutil
 import socket
 import struct
@@ -94,6 +96,15 @@ def book():
     def pf(open: Price, close: Price) -> Weights:
         return Weights(cs_rank(close / lag(close, 5)) / 4.0, rebalance=True)
     return pf
+
+
+def named(n, unit) -> str:
+    """``n`` of ``unit`` as this pandas spells it: before 2.2, the ends of months, quarters and years are M, Q and Y."""
+    try:
+        pd.tseries.frequencies.to_offset(unit)
+    except ValueError:
+        unit = re.sub("^([MQY])E", r"\1", unit)
+    return f"{n}{unit}"
 
 
 @contextlib.contextmanager
@@ -1219,26 +1230,28 @@ class TypesOfTime(Held):
                         for x in got.index:  # the first instant of its day
                             self.assertNotEqual((x - pd.Timedelta("1us")).date(), x.date())
 
-    def check_parts(self, df, start, view):
-        """A 3-day period's figures of a view and of an unlocked holdout, by hand from the equity."""
-        first = df.index[0]
-        whole = self.track(df, freq="3D", holdout=start)
+    def check_parts(self, df, start, view, freq="3D", periods_of=None, make=make):
+        """The figures, in periods of several units, of a view and of an unlocked holdout, by hand from the equity."""
+        periods_of = periods_of or (lambda index, first: self.periods_of(index, first, 3))
+        whole = self.track(df, freq=freq, holdout=start)
         res = make().backtest(df)
-        by = self.periods_of(df.index, first, 3)
+        times = res.equity.index
+        first = times[0]
+        by = periods_of(times, first)
         r = res.equity.groupby(by).last().pct_change()
-        r = r[r.index > by[df.index < start].max()]  # the periods that begin in the holdout
+        r = r[r.index > by[times < start].max()]  # the periods that begin in the holdout
         h = whole.unlock(make(), reason="x", who="ab")
         self.assertGreater(len(r), 3)
         self.assertAlmostEqual(h.stats["sharpe"], r.mean() / r.std(ddof=1) * math.sqrt(365), places=8)
         shutil.rmtree(self.side)
-        ds = self.track(df, freq="3D")
+        ds = self.track(df, freq=freq)
         part = ds.between(*view)
         res = make().backtest(part)
-        r = res.equity.groupby(self.periods_of(part.frame().index, first, 3)).last().pct_change().iloc[1:]
+        r = res.equity.groupby(periods_of(res.equity.index, first)).last().pct_change().iloc[1:]
         got = ds.ledger.trials().iloc[-1]
         self.assertEqual(got["periods"], len(r))
         self.assertAlmostEqual(got["sharpe"], r.mean() / r.std(ddof=1), places=10)
-        weir.sweep(make, part, grid={"fast": [5]}, workers=1, freq="3D")
+        weir.sweep(make, part, grid={"fast": [5]}, workers=1, freq=freq)
         self.assertEqual(ds.ledger.trials()["returns"].nunique(), 1)  # a sweep's setting has the same periods
         shutil.rmtree(self.side)
         return h.stats["sharpe"]
@@ -1257,6 +1270,156 @@ class TypesOfTime(Held):
             for at in (24 * 25, 24 * 25 + 24, 24 * 25 + 55):  # the start of a day, the next, the middle of a third
                 with self.subTest(name, at=at):
                     self.check_parts(bars(len(index)).set_axis(index), index[at], (index[at - 24 * 20], index[at + 24 * 10]))
+
+    def units(self):
+        """frequency -> (each date's unit, whether a period is named after its last unit)."""
+        def business(d):  # the last business day that had begun
+            return int(np.busday_count("1970-01-01", d + dt.timedelta(days=1)))
+        return {"W": (lambda d: (d.toordinal() - 1) // 7, True), "W-WED": (lambda d: (d.toordinal() - 4) // 7, True),
+                "B": (business, False),
+                "ME": (lambda d: d.year * 12 + d.month, True), "MS": (lambda d: d.year * 12 + d.month, False),
+                "QE": (lambda d: d.year * 4 + (d.month - 1) // 3, True),
+                "QS": (lambda d: d.year * 4 + (d.month - 1) // 3, False),
+                "QE-FEB": (lambda d: (d.year * 12 + d.month - 3) // 3, True),
+                "YE": (lambda d: d.year, True), "YS": (lambda d: d.year, False)}
+
+    def by_units(self, unit, n):
+        """Each time's period, by hand: ``n`` units from the dataset's first one on. pandas ends a period that is named
+        after its last unit there, so its first one holds one unit."""
+        of, last = self.units()[unit]
+
+        def periods(index, first):
+            u = np.array([of(t.date()) for t in index]) - of(first.date())
+            return -(-u // n) if last else u // n
+        return periods
+
+    def test_calendar_units_count_from_the_datasets_first(self):
+        """Several weeks, months, quarters or years a period: a part has the whole's, and so do older rows."""
+        from weir.relative import resampled
+        for tz in (None, "America/New_York"):
+            index = pd.date_range("2017-01-01", "2024-06-30", freq="D").tz_localize(tz, nonexistent="shift_forward")
+            s = pd.Series(np.arange(float(len(index))), index=index)
+            for unit in self.units():
+                for n in (2, 3):
+                    for start in (366, 367, 370, 396, 424, 500):  # a Tuesday, a month's end, a weekend, ...
+                        by, freq = self.by_units(unit, n), named(n, unit)
+                        origin = index[start] if tz is None else index[start].tz_convert("UTC").tz_localize(None)
+                        whole = resampled(s.iloc[start:], freq, "last")
+                        for at in (start, start + 1, start + 9, start + 45, start + 400, start - 1, start - 20, 0):
+                            part = s.iloc[at:]
+                            with self.subTest(tz=tz, freq=freq, start=start, at=at):
+                                got = resampled(part, freq, "last", origin)
+                                k = by(part.index, index[start])
+                                want = part.groupby(k).last()
+                                self.assertEqual(got.tolist(), want.tolist())
+                                self.assertEqual(resampled(part, freq, "min", origin).tolist(),
+                                                 part.groupby(k).min().tolist())
+                                self.assertEqual(resampled(part, freq, "count", origin).tolist(),
+                                                 part.groupby(k).count().tolist())
+                                if at >= start:  # the names are those of the whole, as pandas gives them
+                                    self.assertEqual(list(got.index), list(whole.index[want.index]))
+                                else:
+                                    self.assertEqual(list(got.index[want.index >= 0]), list(whole.index))
+
+    def test_calendar_units_where_midnights_are_skipped(self):
+        """São Paulo and Havana: a part's periods are the whole's own, as pandas or Weir makes them for it."""
+        from weir.relative import resampled
+        for tz in ("America/Sao_Paulo", "America/Havana"):
+            index = pd.date_range("2017-01-01", periods=8 * 900, freq="3h", tz="UTC").tz_convert(tz)
+            s = pd.Series(np.arange(float(len(index))), index=index)
+            origin = s.index[0].tz_localize(None).normalize().tz_localize(tz).tz_convert("UTC").tz_localize(None)
+            for unit in self.units():
+                whole = resampled(s, named(2, unit), "last")
+                for at in (1, 11, 700, 2292, 2300, 3001):
+                    with self.subTest(tz=tz, unit=unit, at=at):
+                        got = resampled(s.iloc[at:], named(2, unit), "last", origin)
+                        self.assertEqual(got.tolist(), whole.tolist()[-len(got):])
+                        self.assertEqual(list(got.index), list(whole.index[-len(got):]))
+                        self.assertLess(whole.tolist()[-len(got) - 1] if len(got) < len(whole) else -1, at)
+
+    def test_rows_with_gaps_and_by_the_hour(self):
+        """A part that starts in a gap, with empty periods inside it, and hourly rows."""
+        from weir.relative import resampled
+        index = pd.date_range("2023-01-04 07:00", periods=24 * 300, freq="h", tz="UTC").tz_convert("America/New_York")
+        s = pd.Series(np.arange(float(len(index))), index=index)
+        s = s[(index.month != 4) & (index.month != 5) & (index.dayofweek < 5)]
+        s.iloc[::7] = np.nan
+        origin = pd.Timestamp("2023-01-04 05:00")
+        for unit in self.units():
+            by = self.by_units(unit, 2)(s.index, index[0])
+            for at in (0, 31, 500, 1500, len(s) - 30):
+                with self.subTest(unit, at=at):
+                    got = resampled(s.iloc[at:], named(2, unit), "last", origin)
+                    want = s.iloc[at:].groupby(by[at:]).last().reindex(range(by[at], by[-1] + 1))
+                    np.testing.assert_array_equal(got.to_numpy(), want.to_numpy())
+
+    def test_several_calendar_units_from_a_part(self):
+        """The ledger's figures of a view and an unlocked holdout, in periods of several weeks, business days, months."""
+        for tz in (None, "America/New_York"):
+            df = bars(1600) if tz is None else bars(1600).tz_localize(tz)
+            at = lambda x: pd.Timestamp(x, tz=tz)  # noqa: E731
+            # views that start in the other unit of a period, where pandas' own count from there would be off
+            for unit, n, start in (("W", 2, "2020-02-17"), ("B", 3, "2020-02-13"), ("B", 2, "2020-02-13"),
+                                   ("ME", 2, "2020-02-12"), ("MS", 3, "2020-02-12"), ("QE", 2, "2020-04-01")):
+                with self.subTest(tz=tz, unit=unit, n=n):
+                    self.check_parts(df, at("2021-02-10"), (at(start), at("2024-01-20")), named(n, unit),
+                                     self.by_units(unit, n))
+            with self.subTest("a day", tz=tz):
+                self.check_parts(df, at("2023-02-10"), (at("2020-02-12"), at("2022-01-20")), "2D",
+                                 lambda index, first: self.periods_of(index, first, 2))
+
+    def test_a_panel_whose_instruments_start_on_different_days(self):
+        """The dataset's first row is the grid's start, whichever instrument has it, and a view may not hold that one."""
+        df = panel(700)
+        t, who = df.index.get_level_values(0), df.index.get_level_values(1)
+        late = {"A": 0, "B": 11, "C": 38}
+        df = df[(t - t[0]).days.to_numpy() >= np.array([late[x] for x in who])]
+        df = df[~((who[(t - t[0]).days.to_numpy() >= np.array([late[x] for x in who])] == "A")
+                  & (df.index.get_level_values(0) > pd.Timestamp("2020-02-10"))
+                  & (df.index.get_level_values(0) < pd.Timestamp("2020-06-01")))]
+        for unit, n, start in (("W", 2, "2020-03-17"), ("B", 3, "2020-03-12"), ("ME", 2, "2020-04-02")):
+            with self.subTest(unit):
+                self.check_parts(df, pd.Timestamp("2021-02-10"), (start, "2021-10-20"), named(n, unit),
+                                 self.by_units(unit, n), make=lambda fast=5: make(fast, sleeves=3))
+
+    def test_older_rows_at_the_front(self):
+        """Older rows added to a tracked file: W0925, and the periods stay where they were, with new ones before them."""
+        df = bars(500)
+        for freq, at, by in (("2W", 103, self.by_units("W", 2)), ("3B", 103, self.by_units("B", 3)),
+                             (named(2, "ME"), 100, self.by_units("ME", 2)),
+                             ("3D", 100, lambda index, first: self.periods_of(index, first, 3))):
+            with self.subTest(freq):
+                ds = self.track(df.iloc[at:], freq=freq)
+                make().backtest(ds)
+                before = ds._grid().labels(ds._rows.us)
+                with seen("W0925") as said:
+                    more = self.open(df)
+                self.assertEqual(len(said), 1)
+                after = more._grid().labels(more._rows.us)
+                self.assertEqual(after[-len(before):].tolist(), before.tolist())
+                self.assertGreater(len(after), len(before))
+                part = more.between(df.index[at], df.index[-1] + pd.Timedelta("1D"))
+                make().backtest(part)
+                e = make().backtest(more).equity
+                t = more.ledger.trials()
+                self.assertEqual(t["returns"].iloc[0], t["returns"].iloc[1])  # the same rows: the same trial
+                self.assertEqual(more.ledger.stats()["n_ledger"], 2)
+                r = e.groupby(by(df.index, df.index[at])).last().pct_change().iloc[1:]
+                self.assertEqual(t["periods"].iloc[-1], len(r))
+                self.assertAlmostEqual(t["sharpe"].iloc[-1], r.mean() / r.std(ddof=1), places=10)
+                shutil.rmtree(self.side)
+
+    def test_business_hours_are_refused(self):
+        for freq in ("bh", "2bh", "cbh", "BH", "2BH", "CBH", "3CBH"):  # pandas 3 doesn't know the capitals
+            with self.subTest(freq), warnings.catch_warnings(), self.assertRaises(ValueError) as e:
+                warnings.simplefilter("ignore", FutureWarning)  # pandas 2 says they will go
+                self.track(freq=freq)
+            self.assertEqual(str(e.exception), f"freq={freq!r} counts business hours, and those periods would differ "
+                             "between the data and a part of it. Use hours (\"h\") or business days (\"B\")")
+            self.assertFalse(os.path.exists(os.path.join(self.side, "manifest.json")))
+        for freq in ("nonsense", "BHX", "XD"):
+            with self.subTest(freq), self.assertRaisesRegex(ValueError, "must be a pandas frequency"):
+                self.track(freq=freq)
 
     def test_a_midnight_the_clocks_skip(self):
         """São Paulo's 4 November 2018 has no midnight: the ledger's periods are ``stats()``'s own there too."""
