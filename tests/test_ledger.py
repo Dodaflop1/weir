@@ -1348,9 +1348,11 @@ class TypesOfTime(Held):
         for tz in (None, "America/New_York"):
             df = bars(1600) if tz is None else bars(1600).tz_localize(tz)
             at = lambda x: pd.Timestamp(x, tz=tz)  # noqa: E731
-            for unit, n in (("W", 2), ("B", 3), ("B", 2), ("ME", 2), ("MS", 3), ("QE", 2)):
+            # views that start in the other unit of a period, where pandas' own count from there would be off
+            for unit, n, start in (("W", 2, "2020-02-17"), ("B", 3, "2020-02-13"), ("B", 2, "2020-02-13"),
+                                   ("ME", 2, "2020-02-12"), ("MS", 3, "2020-02-12"), ("QE", 2, "2020-04-01")):
                 with self.subTest(tz=tz, unit=unit, n=n):
-                    self.check_parts(df, at("2021-02-10"), (at("2020-02-12"), at("2024-01-20")), f"{n}{unit}",
+                    self.check_parts(df, at("2021-02-10"), (at(start), at("2024-01-20")), f"{n}{unit}",
                                      self.by_units(unit, n))
             with self.subTest("a day", tz=tz):
                 self.check_parts(df, at("2023-02-10"), (at("2020-02-12"), at("2022-01-20")), "2D",
@@ -1365,18 +1367,19 @@ class TypesOfTime(Held):
         df = df[~((who[(t - t[0]).days.to_numpy() >= np.array([late[x] for x in who])] == "A")
                   & (df.index.get_level_values(0) > pd.Timestamp("2020-02-10"))
                   & (df.index.get_level_values(0) < pd.Timestamp("2020-06-01")))]
-        for unit, n in (("W", 2), ("B", 3), ("ME", 2)):
+        for unit, n, start in (("W", 2, "2020-03-17"), ("B", 3, "2020-03-12"), ("ME", 2, "2020-04-02")):
             with self.subTest(unit):
-                self.check_parts(df, pd.Timestamp("2021-02-10"), ("2020-03-12", "2021-10-20"), f"{n}{unit}",
+                self.check_parts(df, pd.Timestamp("2021-02-10"), (start, "2021-10-20"), f"{n}{unit}",
                                  self.by_units(unit, n), make=lambda fast=5: make(fast, sleeves=3))
 
     def test_older_rows_at_the_front(self):
         """Older rows added to a tracked file: W0925, and the periods stay where they were, with new ones before them."""
         df = bars(500)
-        for freq, by in (("2W", self.by_units("W", 2)), ("3B", self.by_units("B", 3)), ("2ME", self.by_units("ME", 2)),
-                         ("3D", lambda index, first: self.periods_of(index, first, 3))):
+        for freq, at, by in (("2W", 103, self.by_units("W", 2)), ("3B", 103, self.by_units("B", 3)),
+                             ("2ME", 100, self.by_units("ME", 2)),
+                             ("3D", 100, lambda index, first: self.periods_of(index, first, 3))):
             with self.subTest(freq):
-                ds = self.track(df.iloc[100:], freq=freq)
+                ds = self.track(df.iloc[at:], freq=freq)
                 make().backtest(ds)
                 before = ds._grid().labels(ds._rows.us)
                 with seen("W0925") as said:
@@ -1385,22 +1388,28 @@ class TypesOfTime(Held):
                 after = more._grid().labels(more._rows.us)
                 self.assertEqual(after[-len(before):].tolist(), before.tolist())
                 self.assertGreater(len(after), len(before))
-                part = more.between(df.index[100], df.index[-1] + pd.Timedelta("1D"))
+                part = more.between(df.index[at], df.index[-1] + pd.Timedelta("1D"))
                 make().backtest(part)
                 e = make().backtest(more).equity
                 t = more.ledger.trials()
                 self.assertEqual(t["returns"].iloc[0], t["returns"].iloc[1])  # the same rows: the same trial
                 self.assertEqual(more.ledger.stats()["n_ledger"], 2)
-                r = e.groupby(by(df.index, df.index[100])).last().pct_change().iloc[1:]
+                r = e.groupby(by(df.index, df.index[at])).last().pct_change().iloc[1:]
                 self.assertEqual(t["periods"].iloc[-1], len(r))
                 self.assertAlmostEqual(t["sharpe"].iloc[-1], r.mean() / r.std(ddof=1), places=10)
                 shutil.rmtree(self.side)
 
     def test_business_hours_are_refused(self):
-        for freq in ("bh", "2bh", "cbh"):
-            with self.subTest(freq), self.assertRaisesRegex(ValueError, "counts business hours.*Use hours"):
+        for freq in ("bh", "2bh", "cbh", "BH", "2BH", "CBH", "3CBH"):  # pandas 3 doesn't know the capitals
+            with self.subTest(freq), warnings.catch_warnings(), self.assertRaises(ValueError) as e:
+                warnings.simplefilter("ignore", FutureWarning)  # pandas 2 says they will go
                 self.track(freq=freq)
+            self.assertEqual(str(e.exception), f"freq={freq!r} counts business hours, and those periods would differ "
+                             "between the data and a part of it. Use hours (\"h\") or business days (\"B\")")
             self.assertFalse(os.path.exists(os.path.join(self.side, "manifest.json")))
+        for freq in ("nonsense", "BHX", "XD"):
+            with self.subTest(freq), self.assertRaisesRegex(ValueError, "must be a pandas frequency"):
+                self.track(freq=freq)
 
     def test_a_midnight_the_clocks_skip(self):
         """São Paulo's 4 November 2018 has no midnight: the ledger's periods are ``stats()``'s own there too."""

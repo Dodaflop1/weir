@@ -1341,8 +1341,12 @@ def _declare(store, name, rows, freq, periods, block, who, start=None) -> dict:
         try:
             off = pd.tseries.frequencies.to_offset(freq)
         except ValueError:
-            raise ValueError(f"freq= must be a pandas frequency such as \"D\", as stats() takes it, or None, not "
-                             f"{freq!r}") from None
+            off = None
+            with contextlib.suppress(ValueError, AttributeError):  # "BH", which pandas 3 doesn't know
+                off = pd.tseries.frequencies.to_offset(freq.lower())
+            if not isinstance(off, pd.offsets.BusinessHour):
+                raise ValueError(f"freq= must be a pandas frequency such as \"D\", as stats() takes it, or None, not "
+                                 f"{freq!r}") from None
         if isinstance(off, pd.offsets.BusinessHour):  # its bins begin where the rows do, whatever they count from
             raise ValueError(f"freq={freq!r} counts business hours, and those periods would differ between the data "
                              "and a part of it. Use hours (\"h\") or business days (\"B\")")
