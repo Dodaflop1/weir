@@ -55,14 +55,23 @@ def v32_panel_cs_research(a: Ratio, x: Ratio, size: Ratio, z: Ratio, s: Category
             "sized": cs_residual(where(a > 0.0, 1.0, 0.0), [size, a > 1.0], by=cs_bucket(size, 2))}
 
 
+def normal(rng, loc, scale, shape):
+    """``rng.normal(loc, scale, shape)``, bit for bit as numpy gives it on x86-64 (``loc + scale * z``, two roundings),
+    on every platform, as ``adjusted_golden_program.uniform`` does for its draws: numpy's macOS arm64 build fuses the
+    multiply and add (one rounding), which changed the last bit of some inputs, and so the outputs."""
+    return loc + scale * rng.standard_normal(shape)
+
+
 def panel():
     """``(cols, presence)``: each input as (LANES, ROWS), and the cells present."""
     rng = np.random.default_rng(2800)
     shape = (LANES, ROWS)
-    a = rng.normal(0, 2, shape)
+    a = normal(rng, 0, 2, shape)
     a[:, ::2] = np.round(a[:, ::2] * 4) / 4
     a[(a == 0.0) & (rng.random(shape) < 0.5)] = -0.0
-    x, size, z = rng.normal(1, 0.3, shape), rng.normal(20, 2, shape), np.round(rng.normal(0, 1, shape) * 2) / 2
+    x, size, z = normal(rng, 1, 0.3, shape), normal(rng, 20, 2, shape), np.round(normal(rng, 0, 1, shape) * 2) / 2
+    # the one draw from the distribution's tail, which numpy makes with the C library's `log1p`: as recorded
+    size[9, 18] = float.fromhex("0x1.8d73977ae00dap+3")
     s = np.minimum(np.arange(LANES) // 4, 2)[:, None] * np.ones(shape)
     s[11] = 3.0                                # a group of one
     s[:, 40:] = rng.integers(0, 3, (LANES, 30))
