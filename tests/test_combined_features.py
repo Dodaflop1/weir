@@ -5,6 +5,7 @@ import contextlib
 import functools
 import glob
 import hashlib
+import importlib.util
 import itertools
 import json
 import os
@@ -41,6 +42,8 @@ from weir.labels import fwd_return  # noqa: E402
 from weir.orders import Strategy  # noqa: E402
 from weir.reconcile import SimBroker, read_fills, reconcile  # noqa: E402
 from weir.run import CsvBars, Halted, Limits, Refused, Runner, SimExchange, replay  # noqa: E402
+
+HAS_PYARROW = importlib.util.find_spec("pyarrow") is not None
 
 
 def bars(n=60, seed=1, **more):
@@ -260,6 +263,28 @@ class DividendsOnTheOrderLayer(unittest.TestCase):
                 np.testing.assert_allclose(sold[sold != 0.0], [paid * x for x in (0.3, 0.2, 0.5)], atol=1e-9)
 
 
+# The strategies of StressesOfTheOrderLayer.test_the_rest_is_refused, at the module's top level: a worker that is spawned
+# (Windows, macOS) imports them.
+@strategy(size=units(100), lot=5)
+def late_lot(t: Time, open: Price, high: Price, low: Price, close: Price):
+    return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), exit=close < lag(close, 1))
+
+
+@strategy(size=units(100), size_at="decision")
+def late_decision(t: Time, open: Price, high: Price, low: Price, close: Price):
+    return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), exit=close < lag(close, 1))
+
+
+@strategy(size=units(100))
+def late_adds(t: Time, open: Price, high: Price, low: Price, close: Price):
+    return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), exit=close < lag(close, 1), pyramiding=2)
+
+
+@strategy(size=units(100))
+def late_trade(t: Time, open: Price, high: Price, low: Price, close: Price, trade: weir.Trade):
+    return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), exit=trade.bars > 3.0)
+
+
 class StressesOfTheOrderLayer(unittest.TestCase):
     """0026's delay and worst fill on 0020's and 0036's brokers."""
 
@@ -292,25 +317,13 @@ class StressesOfTheOrderLayer(unittest.TestCase):
 
     def test_the_rest_is_refused(self):
         """REHEARSAL: what a late order's size, trade and legs are is a design's to say."""
-        def rules(make, **opts):
-            return weir.Strategy(make, "r", size=weir.units(100), **opts)
-
-        def plain(t: Time, open: Price, high: Price, low: Price, close: Price):
-            return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), exit=close < lag(close, 1))
-
-        def adds(t: Time, open: Price, high: Price, low: Price, close: Price):
-            return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), exit=close < lag(close, 1), pyramiding=2)
-
-        def reads(t: Time, open: Price, high: Price, low: Price, close: Price, trade: weir.Trade):
-            return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), exit=trade.bars > 3.0)
-        for name, s in {"lot": rules(plain, lot=5), "decision": rules(plain, size_at="decision"), "adds": rules(adds),
-                        "trade": rules(reads)}.items():
+        for name, s in {"lot": late_lot, "decision": late_decision, "adds": late_adds, "trade": late_trade}.items():
             for how in ({"delay": 1}, {"worst_fill": True}):
                 with self.subTest(name, how=how), self.assertRaisesRegex(ValueError, "don't work yet with a size series"):
                     s._stressed(**how)
             with self.subTest(name), warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                rep = fragility.fragility(s, bars(120, seed=5), control=0, shifts=())
+                rep = fragility.fragility(s, bars(120, seed=5), control=0, shifts=(), workers=2)
                 table = rep.table
                 self.assertIn("don't work yet with a size series", table.loc["delay_1", "note"])
                 self.assertEqual(table.loc["drop_best_1", "status"], "ran")
@@ -566,10 +579,11 @@ class TrackedDatasets(unittest.TestCase):
         for source in sources:
             with tempfile.TemporaryDirectory() as d:
                 with self.assertRaisesRegex(ValueError, f"{name}.* a tracked dataset"):
-                    quiet(self.held().backtest, source, out=os.path.join(d, "out.parquet"))
+                    quiet(self.held().backtest, source, **({"out": os.path.join(d, "out.parquet")} if HAS_PYARROW else {}))
                 self.assertEqual(os.listdir(d), [])
         self.assertEqual(len(ds.ledger.entries()), n)
 
+    @unittest.skipUnless(HAS_PYARROW, "needs pyarrow")
     def test_a_tracked_file_is_not_read_in_chunks(self):
         """0032's result has no returns to record, and nothing would keep the holdout's rows out."""
         for beside in (True, False):
@@ -583,48 +597,78 @@ class TrackedDatasets(unittest.TestCase):
                              weir.chunks(weir.read_parquet(path)), weir.read_parquet(path, filters=[("close", ">", 0.0)]))
 
     def test_a_datasets_rows_are_not_read_in_chunks(self):
-        """Frames of an open dataset, whole or only the locked rows, and a copy of its file: one instrument's and a
-        panel's, in chunks of a timestamp and in large ones, of pandas, Arrow and Polars."""
+        """Frames of an open dataset, whole or only the locked rows: one instrument's and a panel's, in chunks of a
+        timestamp and in large ones, of pandas and Polars."""
+        self.rows_in_chunks(parquet=False)
+
+    @unittest.skipUnless(HAS_PYARROW, "needs pyarrow")
+    def test_a_parquet_datasets_rows_are_not_read_in_chunks(self):
+        """The same of a Parquet file, and the file itself and a copy of it, in Arrow's chunks too."""
+        self.rows_in_chunks(parquet=True)
+
+    def rows_in_chunks(self, parquet):
+        name = "bars.parquet" if parquet else "bars.pkl"
         for many in (False, True):
             with self.subTest(many=many), tempfile.TemporaryDirectory() as d:
-                path = os.path.join(d, "bars.parquet")
+                path = os.path.join(d, name)
                 df = bars(3000 if not many else 700).drop(columns="t")
                 other = bars(len(df), seed=2).drop(columns="t")
                 if many:
                     df, other = (pd.concat({"a": x, "b": x * 1.5}, names=["i", "t"]).swaplevel().sort_index()
                                  for x in (df, other))
-                df.to_parquet(path)
+                df.to_parquet(path) if parquet else df.to_pickle(path)
                 start = df.index.get_level_values(-2 if many else 0)[-len(df) // 5]
-                ds = weir.dataset(path, track=True, holdout=start, who="x")
+                ds = weir.dataset(path, track=True, holdout=start, who="x",
+                                  **({} if parquet else {"loader": pd.read_pickle}))
                 step = 2 if many else 1
                 cut = lambda x, k: weir.chunks([x[i:i + k] for i in range(0, len(x), k)])  # noqa: E731
                 locked = df[df.index.get_level_values(-2 if many else 0) >= start]
-                copy = os.path.join(d, "copy.parquet")
-                shutil.copy(path, copy)
                 sources = [cut(df, 500), cut(ds.frame(), 500), cut(locked, 100), cut(locked[-60:], step),
-                           cut(pd.concat([df[:-200], other[-200:]]), 500), cut(df.astype(object), 1000),
-                           weir.chunks(list(weir.read_parquet(path, chunk_rows=400))),
-                           weir.read_parquet(copy, chunk_rows=70)]
+                           cut(pd.concat([df[:-200], other[-200:]]), 500), cut(df.astype(object), 1000)]
+                if parquet:
+                    copy = os.path.join(d, "copy.parquet")
+                    shutil.copy(path, copy)
+                    sources += [weir.chunks(list(weir.read_parquet(path, chunk_rows=400))),
+                                weir.read_parquet(copy, chunk_rows=70)]
                 if not many:
                     sources += [cut(df.reset_index(names="when"), 500), cut(df.reset_index(drop=True), 500),
                                 cut(ds.frame().reset_index(drop=True), 7)]
                     with contextlib.suppress(ImportError):
                         import polars as pl
                         sources.append(weir.chunks([pl.from_pandas(df.reset_index(names="when"))]))
-                self.refused(ds, "bars.parquet", *sources)
+                self.refused(ds, name, *sources)
                 # other data at the same times is no dataset's, nor is a run after recognition was turned off, which the
                 # ledger says
                 self.assertEqual(quiet(self.held().backtest, cut(other, 500)).rows, len(df))
                 weir.ledger.recognise(False)
                 try:
                     self.assertEqual(quiet(self.held().backtest, cut(df, 500)).rows, len(df))
-                    self.refused(ds, "bars.parquet", weir.read_parquet(path))
+                    if parquet:
+                        self.refused(ds, name, weir.read_parquet(path))
                 finally:
                     weir.ledger.recognise(True)
 
+    def test_rows_that_share_one_column_are_not_the_datasets(self):
+        """A program reads one column. Where a resampled copy, or other data with the same closes, holds the dataset's
+        values, it runs, as it does whole; a copy is still refused, whatever is read of it."""
+        def read(df, other, chunk_rows=None, columns=None, filters=()):
+            for column, _, least in filters:
+                df = df[df[column] > least]
+            if columns is not None:
+                df = df[[c for c in columns if c in df.columns]]
+            k = chunk_rows or len(df)
+            return weir.chunks([df[i:i + k] for i in range(0, len(df), k)])
+        self.one_column(read, "bars.pkl", pd.DataFrame.to_pickle, loader=pd.read_pickle)
+
+    @unittest.skipUnless(HAS_PYARROW, "needs pyarrow")
     def test_a_file_that_shares_one_column_is_not_the_datasets(self):
-        """A program reads one column of a file. Where a resampled copy, or other data with the same closes, holds the
-        dataset's values, it runs, as it does whole; a copy is still refused, whatever is read of it."""
+        """The same of Parquet files."""
+        def read(df, other, **how):
+            df.to_parquet(other)
+            return weir.read_parquet(other, **how)
+        self.one_column(read, "bars.parquet", pd.DataFrame.to_parquet)
+
+    def one_column(self, read, name, write, **opts):
         @signal
         def of_open(open: Price):
             return rolling_mean(open, 3)
@@ -647,32 +691,32 @@ class TrackedDatasets(unittest.TestCase):
             wide = (lambda x: pd.concat({"a": x, "b": x * 1.5}, names=["i", "t"]).swaplevel().sort_index()) if many \
                 else (lambda x: x)
             with tempfile.TemporaryDirectory() as d:
-                path, other = os.path.join(d, "bars.parquet"), os.path.join(d, "other.parquet")
-                wide(one).to_parquet(path)
-                ds = weir.dataset(path, track=True, holdout="2024-04-01", who="x")
+                path, other = os.path.join(d, name), os.path.join(d, "other.parquet")
+                write(wide(one), path)
+                ds = weir.dataset(path, track=True, holdout="2024-04-01", who="x", **opts)
                 lines = len(ds.ledger.entries())
-                for name, (sig, df) in near.items():
+                for case, (sig, df) in near.items():
                     df = wide(df)
-                    df.to_parquet(other)
                     for how in ({}, {"chunk_rows": 70}, {"columns": [*df.index.names, sig.inputs[0][0]]},
                                 {"filters": [("volume", ">", 100.0)]}):
-                        with self.subTest(name, many=many, **how):
-                            read = weir.read_parquet(other, **how)
-                            self.assertGreater(quiet(sig.backtest, read).rows, 0)
-                            self.assertGreater(quiet(sig.backtest, weir.chunks(read)).rows, 0)
+                        if "columns" in how and not name.endswith(".parquet"):
+                            continue  # a frame of that column alone does hold the dataset's rows; a file has the others
+                        with self.subTest(case, many=many, **how):
+                            self.assertGreater(quiet(sig.backtest, read(df, other, **how)).rows, 0)
+                            self.assertGreater(quiet(sig.backtest, weir.chunks(read(df, other, **how))).rows, 0)
                 self.assertEqual(len(ds.ledger.entries()), lines)
                 copies = [wide(one), wide(one)[-len(wide(one)) // 4:], wide(one).drop(columns="volume")]
                 if not many:
                     copies += [one.reset_index(names="when"), one.reset_index(drop=True)]
                 for i, df in enumerate(copies):
-                    df.to_parquet(other)
                     for sig in (of_open, of_close):
                         for how in ({}, {"chunk_rows": 70}, {"filters": [("close", ">", 0.0)]},
                                     {"columns": [*(x for x in df.index.names if x), sig.inputs[0][0]]}):
                             with self.subTest(copy=i, sig=sig.name, many=many, **how):
-                                with self.assertRaisesRegex(ValueError, "bars.parquet, a tracked dataset"):
-                                    quiet(sig.backtest, weir.read_parquet(other, **how))
+                                with self.assertRaisesRegex(ValueError, f"{name}, a tracked dataset"):
+                                    quiet(sig.backtest, read(df, other, **how))
 
+    @unittest.skipUnless(HAS_PYARROW, "needs pyarrow")
     def test_other_names_of_a_tracked_file(self):
         """A link of either kind and a folder that is a dataset, in a process that hasn't opened it."""
         with tempfile.TemporaryDirectory() as d:
