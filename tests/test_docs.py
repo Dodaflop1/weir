@@ -707,8 +707,7 @@ class DocExamples(unittest.TestCase):
 class Reference(unittest.TestCase):
     def setUp(self):
         self.weir = wr.import_weir()
-        from weir.diagnostics import EXPLANATIONS
-        self.explanations = EXPLANATIONS
+        self.explanations = wr.all_explanations()
 
     def test_every_export_is_in_one_group(self):
         wr.check_groups(list(self.weir.__all__))
@@ -728,16 +727,16 @@ class Reference(unittest.TestCase):
         # each design that adds a submodule adds its name here, so none is lost in a merge: a count can't tell
         self.assertEqual({m for m, _, _ in wr.SUBMODULES},
                          {"research", "ta", "margin", "actions", "account_rules", "calendars", "futures", "run", "ledger",
-                          "labels", "ml", "reconcile", "reconcile_adapters"})
+                          "labels", "ml", "reconcile", "reconcile_adapters", "lint"})
         for anchor in ("research.stats", "ta.rsi", "margin.funding_per_bar", "futures.NQ", "calendars.restamp_daily",
                        "actions.split_column", "ledger.recognise", "run.Runner", "reconcile.reconcile",
-                       "reconcile_adapters.ibkr_flex"):
+                       "reconcile_adapters.ibkr_flex", "lint.lint_paths"):
             self.assertIn(f'<span id="{anchor}"></span>', page)
         self.assertIn("NQ = Spec('NQ'", page)
         self.assertIn("| `IR` | everything but `to_text` |", page)
         self.assertIn("| `res.futures` | `names`, `oi_column`, ", page)
         self.assertLessEqual(set(wr.SHOWN_AS), set(wr.PRIVATE_ATTRIBUTES))
-        self.assertEqual(page.count(wr.PROVISIONAL), 4)   # futures, run, reconcile and its adapters
+        self.assertEqual(page.count(wr.PROVISIONAL), 5)   # futures, run, reconcile and its adapters, lint
 
     def test_a_stale_submodule_list_fails(self):
         def changed(mod, names):
@@ -804,6 +803,13 @@ class Reference(unittest.TestCase):
             self.assertEqual(kind, "check")
             self.assertIn("W0935: 13 expected bars are missing", report)
             self.assertIn("raises:", wr.diagnostic_page("W0935", self.explanations["W0935"], ("x", kind, report)))
+            path = os.path.join(tmp, "L0103.py")
+            shutil.copy(wr.example_path("L0101"), path)
+            with self.assertRaisesRegex(wr.ExampleError, "gives L0101, not L0103"):
+                wr.run_example(path, "L0103")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("raise SystemExit\nx.bfill()\n")    # linted, never run
+            self.assertEqual(wr.run_example(path, "L0103")[0], "lint")
             kind, report = wr.run_example(wr.example_path("W0101"), "W0101")
             self.assertEqual(kind, "error")
             self.assertIn("--> W0101.py:7:12", report)
@@ -827,6 +833,7 @@ class Reference(unittest.TestCase):
         self.assertIn("usage: weir [-h]", page)
         self.assertIn("## weir explain", page)
         self.assertIn("## weir check", page)
+        self.assertIn("## weir lint", page)
 
 
 @unittest.skipUnless(wr is not None and RUN_EXAMPLES, "set WEIR_DOC_EXAMPLES=1 to run the diagnostic examples")
