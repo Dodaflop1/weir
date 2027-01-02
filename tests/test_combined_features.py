@@ -243,6 +243,28 @@ class DividendsOnTheOrderLayer(unittest.TestCase):
                 np.testing.assert_allclose(sold[sold != 0.0], [paid * x for x in (0.3, 0.2, 0.5)], atol=1e-9)
 
 
+# The strategies of StressesOfTheOrderLayer.test_the_rest_is_refused, at the module's top level: a worker that is spawned
+# (Windows, macOS) imports them.
+@strategy(size=units(100), lot=5)
+def late_lot(t: Time, open: Price, high: Price, low: Price, close: Price):
+    return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), exit=close < lag(close, 1))
+
+
+@strategy(size=units(100), size_at="decision")
+def late_decision(t: Time, open: Price, high: Price, low: Price, close: Price):
+    return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), exit=close < lag(close, 1))
+
+
+@strategy(size=units(100))
+def late_adds(t: Time, open: Price, high: Price, low: Price, close: Price):
+    return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), exit=close < lag(close, 1), pyramiding=2)
+
+
+@strategy(size=units(100))
+def late_trade(t: Time, open: Price, high: Price, low: Price, close: Price, trade: weir.Trade):
+    return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), exit=trade.bars > 3.0)
+
+
 class StressesOfTheOrderLayer(unittest.TestCase):
     """0026's delay and worst fill on 0020's and 0036's brokers."""
 
@@ -275,25 +297,13 @@ class StressesOfTheOrderLayer(unittest.TestCase):
 
     def test_the_rest_is_refused(self):
         """REHEARSAL: what a late order's size, trade and legs are is a design's to say."""
-        def rules(make, **opts):
-            return weir.Strategy(make, "r", size=weir.units(100), **opts)
-
-        def plain(t: Time, open: Price, high: Price, low: Price, close: Price):
-            return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), exit=close < lag(close, 1))
-
-        def adds(t: Time, open: Price, high: Price, low: Price, close: Price):
-            return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), exit=close < lag(close, 1), pyramiding=2)
-
-        def reads(t: Time, open: Price, high: Price, low: Price, close: Price, trade: weir.Trade):
-            return Orders(entry=where(close > lag(close, 1), 1.0, 0.0), exit=trade.bars > 3.0)
-        for name, s in {"lot": rules(plain, lot=5), "decision": rules(plain, size_at="decision"), "adds": rules(adds),
-                        "trade": rules(reads)}.items():
+        for name, s in {"lot": late_lot, "decision": late_decision, "adds": late_adds, "trade": late_trade}.items():
             for how in ({"delay": 1}, {"worst_fill": True}):
                 with self.subTest(name, how=how), self.assertRaisesRegex(ValueError, "don't work yet with a size series"):
                     s._stressed(**how)
             with self.subTest(name), warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                rep = fragility.fragility(s, bars(120, seed=5), control=0, shifts=())
+                rep = fragility.fragility(s, bars(120, seed=5), control=0, shifts=(), workers=2)
                 table = rep.table
                 self.assertIn("don't work yet with a size series", table.loc["delay_1", "note"])
                 self.assertEqual(table.loc["drop_best_1", "status"], "ran")
