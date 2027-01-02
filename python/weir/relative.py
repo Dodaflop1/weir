@@ -172,16 +172,21 @@ def resampled(s, freq, how, origin=None):
     ``stats``).
 
     ``origin``, a naive UTC time: where bins that pandas counts from the data's first day count from instead (hours and
-    shorter, and days without a time zone), so a part of the data has the periods of the whole (design 0027)."""
+    shorter, and days: with a time zone, from its local day), so a part of the data has the periods of the whole
+    (design 0027)."""
     import pandas as pd
     if origin is not None:
         step = pd.tseries.frequencies.to_offset(freq)
         day, tz = isinstance(step, pd.offsets.Day), s.index.tz
-        if (day and tz is not None) or not isinstance(step, (pd.offsets.Tick, pd.offsets.Day)):
+        if (day and step.n == 1 and tz is not None) or not isinstance(step, (pd.offsets.Tick, pd.offsets.Day)):
             origin = None  # on the calendar: the same wherever the data starts
+        elif day and tz is not None:
+            return _local_days(s, step.n, how, origin)
         elif tz is not None:  # by the clock
             out = resampled(s.set_axis(s.index.tz_convert("UTC").tz_localize(None)), freq, how, origin)
             return out.set_axis(out.index.tz_localize("UTC").tz_convert(tz))
+        elif day:  # the same bins: pandas 3.0 takes no origin with days (2 and 3.1 do)
+            freq = pd.offsets.Hour(24 * step.n)
     try:
         return getattr(s.resample(freq, **({} if origin is None else {"origin": origin})), how)()
     except Exception as e:     # a ValueError, or pytz's own errors before pandas 3, which aren't
@@ -195,6 +200,20 @@ def resampled(s, freq, how, origin=None):
         return out.set_axis(out.index.tz_convert(tz))
     local = pd.DatetimeIndex(np.maximum.accumulate(s.index.tz_localize(None).to_numpy()), name=s.index.name)
     out = getattr(s.set_axis(local).resample(freq), how)()
+    return out.set_axis(_day_start(out.index, tz))
+
+
+def _local_days(s, n, how, origin):
+    """``resampled`` in bins of ``n`` local days, counted from ``origin``'s. A row's day is the last one that had begun,
+    each at its first instant, so it doesn't depend on the rows around it, nor on how long the days are."""
+    import pandas as pd
+    tz = s.index.tz
+    first = origin.tz_localize("UTC").tz_convert(tz).tz_localize(None).normalize()
+    around = pd.Timedelta(days=1)  # clocks set back over midnight: the local date is the day before's
+    days = pd.date_range(s.index.min().tz_localize(None).normalize() - around,
+                         s.index.max().tz_localize(None).normalize() + around, freq="D")
+    day = days[np.searchsorted(_day_start(days, tz).as_unit("us").asi8, s.index.as_unit("us").asi8, side="right") - 1]
+    out = resampled(s.set_axis(day.rename(s.index.name)), f"{n}D", how, first)
     return out.set_axis(_day_start(out.index, tz))
 
 
