@@ -3229,11 +3229,15 @@ REVERSING_LIMIT = ("a reversing limit entry is not supported: use when_in_positi
                    "(design 0016, §3.4)")
 REVERSING_STOP = ("a reversing stop entry is not supported: use when_in_position=\"ignore\", or a market entry "
                   "(design 0036, D1)")
+# REHEARSAL of the merges after 0.9.0: refused until a design says what a late order's size, trade and legs are
+STRESSED_PLACEMENT = ("the delay and the worst fill don't work yet with a size series, `size_at=\"decision\"`, `lot=`, `Trade`, "
+                      "`pyramiding=`, `part()` or several `leg()` targets")
+STRESSED_ROLL = "the delay and the worst fill (design 0026) are not supported with futures rolls"
 FILL_BAR_REVERSE_CAPACITY = ("fill-bar brackets with \"reverse\" are not supported with capacity: a reversal, a capped "
                              "stop on the new position and a market-on-close would be three exits in one bar (design "
                              "0036, D6)")
 # The broker flag word (design 0022, §5.1): param 17 when present. Bit 0 is capacity (design 0021), bit 2 margin
-# and bit 3 financing (design 0022); bits 1 and 4 are design 0020's, 5 and 6 are reserved for design 0026;
+# and bit 3 financing (design 0022); bits 1 and 4 belong to design 0020, 5 (the worst fill) and 6 (the delay) to 0026;
 # bit 7 is the entry orders of design 0036 (stop and stop-limit entries, expiry, cancel); bit 8 the percent costs
 # of design 0039 (`slippage_pct`, `half_spread_pct`); bit 9 design 0036's trade management (phase 2); bit 10
 # design 0039's cost series (phase 2: costs given as series or timetables, `max_age`).
@@ -3267,20 +3271,30 @@ FLAG_TRADE = 32768
 # target legs (1: the plain target), and the level modes of the second and third leg (0 none). Four args: the first
 # and second leg's fractions, the second and third leg's levels. The outputs are `scaling_output_names`.
 FLAG_SCALING = 65536
-FLAG_KNOWN = (FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_DIVIDEND | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS
+# bits 5 and 6: design 0026's stresses (IR 33). Bit 5, the worst fill: market orders and stops fill at the bar's worst
+# price (§3.3), a bound for a backtest only; no params, args or outputs. Bit 6, the delay: one param `d` (1 to
+# MAX_DELAY), no args or outputs: the broker reads the order args the rules gave `d` bars before (§3.2).
+FLAG_WORST_FILL = 32
+FLAG_DELAY = 64
+MAX_DELAY = 64
+FLAG_KNOWN = (FLAG_CAPACITY | FLAG_SPLIT | FLAG_MARGIN | FLAG_FINANCING | FLAG_DIVIDEND | FLAG_WORST_FILL
+              | FLAG_DELAY | FLAG_ENTRY_ORDERS | FLAG_PERCENT_COSTS
               | FLAG_MANAGEMENT | FLAG_COST_SERIES | FLAG_ACCOUNT | FLAG_ROLL | FLAG_REST_FUNDING | FLAG_SIZING
               | FLAG_TRADE | FLAG_SCALING)
-FLAG_RESERVED = ~((1 << 17) - 1)  # bits 17 and up must be 0 (bits 5 and 6 belong to design 0026)
-FLAG_ORDER = (FLAG_CAPACITY, FLAG_SPLIT, FLAG_MARGIN, FLAG_FINANCING, FLAG_DIVIDEND, FLAG_ENTRY_ORDERS, FLAG_PERCENT_COSTS,
+FLAG_RESERVED = ~((1 << 17) - 1)  # bits 17 and up must be 0
+FLAG_ORDER = (FLAG_CAPACITY, FLAG_SPLIT, FLAG_MARGIN, FLAG_FINANCING, FLAG_DIVIDEND, FLAG_WORST_FILL, FLAG_DELAY,
+              FLAG_ENTRY_ORDERS, FLAG_PERCENT_COSTS,
               FLAG_MANAGEMENT, FLAG_COST_SERIES, FLAG_ACCOUNT, FLAG_ROLL, FLAG_REST_FUNDING, FLAG_SIZING,
               FLAG_TRADE, FLAG_SCALING)
 CAPACITY_PARAMS = 21             # 15 + the tick pair + the flag word + 3
 # design 0022 (§5.1): each set bit's params, args and outputs follow in bit order
-BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 0, FLAG_MARGIN: 6, FLAG_FINANCING: 5, FLAG_DIVIDEND: 0, FLAG_ENTRY_ORDERS: 2,
+BLOCK_PARAMS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 0, FLAG_MARGIN: 6, FLAG_FINANCING: 5, FLAG_DIVIDEND: 0, FLAG_WORST_FILL: 0,
+                FLAG_DELAY: 1, FLAG_ENTRY_ORDERS: 2,
                 FLAG_PERCENT_COSTS: 4, FLAG_MANAGEMENT: 5, FLAG_COST_SERIES: 10, FLAG_ACCOUNT: 18, FLAG_ROLL: 9,
                 FLAG_REST_FUNDING: 0, FLAG_SIZING: 2, FLAG_TRADE: 0,
                 FLAG_SCALING: 5}
-BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 1, FLAG_MARGIN: 2, FLAG_FINANCING: 3, FLAG_DIVIDEND: 1, FLAG_ENTRY_ORDERS: 2,
+BLOCK_ARGS = {FLAG_CAPACITY: 3, FLAG_SPLIT: 1, FLAG_MARGIN: 2, FLAG_FINANCING: 3, FLAG_DIVIDEND: 1, FLAG_WORST_FILL: 0,
+              FLAG_DELAY: 0, FLAG_ENTRY_ORDERS: 2,
               FLAG_PERCENT_COSTS: 0, FLAG_MANAGEMENT: 2, FLAG_ACCOUNT: 1, FLAG_ROLL: 3,
               FLAG_REST_FUNDING: 0, FLAG_SIZING: 2, FLAG_TRADE: 1, FLAG_SCALING: 4}
 CAPACITY_OUTPUT_NAMES = BROKER_OUTPUTS[18:22]
@@ -3367,6 +3381,11 @@ MAX_MAINTENANCE = 1.0 - 1e-6
 NO_LONG_LEVEL = 1e-9
 # LUC-177: a relative allowance on the entry cut where the initial margin is dollars per contract
 POINTS_SNAP = 1e-12
+
+
+# design 0026, §3.2: what a delayed broker reads before the first decision, by order arg: entry, exit, stop, target,
+# limit, breakeven, the entry's stop level, cancel, the trail's activation level, the breakeven's offset
+DELAY_EMPTY = (0.0, 0.0, NAN, NAN, NAN, NAN, NAN, 0.0, NAN, NAN)
 
 
 def broker_flags(params) -> int:
@@ -3510,6 +3529,30 @@ def broker_rest_funding(params) -> bool:
     return bool(broker_flags(params) & FLAG_REST_FUNDING)
 
 
+def broker_worst_fill(params) -> bool:
+    """Whether a broker fills market orders and stops at the bar's worst price (design 0026, D6: flag bit 5)."""
+    return bool(broker_flags(params) & FLAG_WORST_FILL)
+
+
+def broker_delay(params) -> int:
+    """The bars a broker's orders reach it late (design 0026, D4: flag bit 6's param), 0 without the bit."""
+    if not broker_flags(params) & FLAG_DELAY:
+        return 0
+    return int(params[broker_blocks(params)[FLAG_DELAY][0]])
+
+
+def broker_order_args(params) -> tuple:
+    """The positions of a broker's order args, what the rules decide at a close and a delay holds back (design 0026,
+    §3.2): entry, exit, stop, target, limit and breakeven; with entry orders the stop level and `cancel`; with
+    trade management the activation level and the offset. Not the market-on-close (nor a sleeve's delisting)."""
+    blocks = broker_blocks(params)
+    out = (4, 5, 6, 7, 8, 10)
+    for bit in (FLAG_ENTRY_ORDERS, FLAG_MANAGEMENT):
+        if bit in blocks:
+            out += (blocks[bit][1], blocks[bit][1] + 1)
+    return out
+
+
 def broker_fill_bar(params) -> bool:
     """Whether a broker's brackets act on their entry's fill bar (design 0036, D6: the management block's first
     param)."""
@@ -3638,20 +3681,22 @@ def after_entry(reason) -> bool:
             or reason == FLAT_TIME)
 
 
-def tv_exit_fill(side, o, h, l, stop, target, ticked=False):
+def tv_exit_fill(side, o, h, l, stop, target, ticked=False, worst=False):
     """TradingView's broker emulator for one bar with an active stop and/or
     target: a gap through a level fills at the open; when the bar touches both,
     the path goes to the extreme nearer the open first. Returns (price, reason)
     or (None, 0.0). It is ``path_exit`` from the open of ``tv_path`` (which
-    never reads the close: the open stands in for it)."""
-    fill, why, _ = tv_exit_at(side, o, h, l, stop, target, ticked)
+    never reads the close: the open stands in for it). ``worst``: the stop
+    first when the bar touches both (``worst_exit_at``)."""
+    fill, why, _ = tv_exit_at(side, o, h, l, stop, target, ticked, worst)
     return fill, why
 
 
-def tv_exit_at(side, o, h, l, stop, target, ticked=False):
+def tv_exit_at(side, o, h, l, stop, target, ticked=False, worst=False):
     """``tv_exit_fill`` with the point of the path where the exit happens, as ``path_exit_at`` gives it."""
     path = tv_path(o, h, l, o, ticked)
-    return path_exit_at(side, path, 0, o, stop, target, 1 if path[1] == h else 2)
+    walk = worst_exit_at if worst else path_exit_at
+    return walk(side, path, 0, o, stop, target, 1 if path[1] == h else 2)
 
 
 def tv_path(o, h, l, c, ticked=False) -> tuple:
@@ -3709,6 +3754,18 @@ def path_exit_at(side, path, seg, start, stop, target, high=None):
         elif has_s and ((b <= stop) if side > 0 else (b >= stop)):
             return stop, STOP, k
     return None, 0.0, None
+
+
+def worst_exit_at(side, path, seg, start, stop, target, high=None):
+    """``path_exit_at`` for the worst fill (design 0026, §3.3): when the path from ``start`` on reaches both levels, the
+    stop fills first, whatever the order. A target already passed at ``start`` still fills there: the stop can't
+    come before it."""
+    fill, why, k = path_exit_at(side, path, seg, start, stop, target, high)
+    if why == TARGET and k != 0:
+        first = path_exit_at(side, path, seg, start, stop, NAN, high)
+        if first[0] is not None:
+            return first
+    return fill, why, k
 
 
 def path_favourable(k, high, side) -> bool:
@@ -3904,6 +3961,22 @@ class Broker:
     path (``_scaled_walk``): the stop, the nearest leg, the account level and
     the resting add, an exit first at one price.
 
+    The worst fill (design 0026, D6, flag bit 5), a bound for a backtest only:
+    every fill at the open (a market entry or exit, either leg of a reversal,
+    0021's rest) and every triggered stop, an entry's too, has the bar's high
+    (a buy) or low (a sell) as its price before costs, and a bar whose path
+    reaches both the stop and the target fills the stop. Limits and targets
+    keep their level (a stop-limit's price is never past its limit), and so do
+    a market-on-close, a liquidation and a fill at an account rule's level.
+    Which orders fill, and the volume
+    they read, don't change.
+
+    The delay (design 0026, D4, flag bit 6): the order args
+    (``broker_order_args``) are the ones the rules gave ``d`` bars before,
+    counting the bars with prices, and before the first of those no entry, no
+    exit and no levels. Every other arg is this bar's. A split in between rescales the waiting prices as it
+    does the pending ones.
+
     The arithmetic order (``gross = (qty * pv) * (px - avg)``, ``pnl = gross -
     commission``) is part of the specification: the Rust kernel mirrors it."""
 
@@ -3914,7 +3987,8 @@ class Broker:
         flags = broker_flags(params)
         if flags & FLAG_RESERVED or flags & ~FLAG_KNOWN:
             raise ValueError(f"broker flag word {flags}: only bits 0 (capacity, design 0021), 1 (splits, design "
-                             "0020), 2 (margin) and 3 (financing, design 0022), 4 (cash dividends, design 0020), 7 "
+                             "0020), 2 (margin) and 3 (financing, design 0022), 4 (cash dividends, design 0020), 5 (worst "
+                             "fill) and 6 (delay, design 0026), 7 "
                              "(entry orders, design 0036), 8 "
                              "(percent costs, design 0039), 9 (trade management, design 0036), 10 (cost series, "
                              "design 0039), 11 (account rules, design 0037), 12 (futures rolls, design 0038), 13 (funding "
@@ -3923,6 +3997,13 @@ class Broker:
         self.rest_funding = bool(flags & FLAG_REST_FUNDING)
         if self.rest_funding and not (flags & FLAG_CAPACITY and flags & FLAG_FINANCING):
             raise ValueError("broker flag bit 13 (funding on a part-filled exit's rest) needs capacity and financing")
+        # design 0026: the worst fill, and the delay's line, the order args of the last `d` bars
+        self.worst_fill = bool(flags & FLAG_WORST_FILL)
+        self.delay, self.d_pos, self.d_at, self.line, self._late = 0, (), 0, [], None
+        if flags & (FLAG_WORST_FILL | FLAG_DELAY) and flags & FLAG_ROLL:
+            raise ValueError(STRESSED_ROLL)
+        if flags & (FLAG_WORST_FILL | FLAG_DELAY) and flags & (FLAG_SIZING | FLAG_TRADE | FLAG_SCALING):
+            raise ValueError(STRESSED_PLACEMENT)
         self.capacity = bool(flags & FLAG_CAPACITY)
         # design 0020, phase 3: the bar's split, read before anything else on the row (§6.3)
         self.split = bool(flags & FLAG_SPLIT)
@@ -3943,6 +4024,12 @@ class Broker:
             self.tick = (p, q) if q else ()  # 0 0: no tick grid
         else:
             self.tick = params[15:]
+        if flags & FLAG_DELAY:
+            d = float(params[self.blocks[FLAG_DELAY][0]])
+            if not (1.0 <= d <= MAX_DELAY and d == math.floor(d)):
+                raise ValueError(f"broker: invalid delay {d} (a whole number of bars from 1 to {MAX_DELAY})")
+            self.delay, self.d_pos = int(d), broker_order_args(params)
+            self.line = [[DELAY_EMPTY[j] for j in self._order_fields(flags)] for _ in range(self.delay)]
         if self.capacity:
             at = self.blocks[FLAG_CAPACITY][0]
             self.cap, self.k, self.open_from = (float(x) for x in params[at:at + 3])
@@ -4265,6 +4352,100 @@ class Broker:
                     self.latched[j] = self._split_level(self.latched[j], q, True)
         self.g_skip = self.g_skip / q  # design 0022: funding per unit, carried from skipped bars
         self.ref_q = self.ref_q * q
+        if self.delay:
+            self._split_line(q)
+
+    # --- design 0026: the delay (§3.2) ------------------------------------------------------
+    @staticmethod
+    def _order_fields(flags) -> tuple:
+        """The order args a broker has, as indices into ``DELAY_EMPTY`` (``broker_order_args``' order)."""
+        return (tuple(range(6)) + ((6, 7) if flags & FLAG_ENTRY_ORDERS else ())
+                + ((8, 9) if flags & FLAG_MANAGEMENT else ()))
+
+    def _split_line(self, q) -> None:
+        """The delay's waiting rows across a split, in the order their turns come. A row's levels are its own
+        entry's (not one the policy will ignore), else those of the position held when its turn comes, as far as the
+        orders ahead of it say: a market entry placed or waiting ahead (nor one ignored), else the position unless an
+        exit is, else a resting entry, which fills only once flat."""
+        resting = self.entry_type != 0.0 or self.stop_type != 0.0
+        held = 0.0 if self.qty == 0.0 else (1.0 if self.qty > 0.0 else -1.0)
+        rest = self.pend if self._rests() else 0.0
+        if self.pend != 0.0 and rest == 0.0:
+            held = self.pend
+        elif self.pend_exit:
+            held = 0.0
+        for k in range(self.delay):
+            row = self.line[(self.d_at + k) % self.delay]
+            own = 0.0 if row[0] == 0.0 or _isnan(row[0]) else (1.0 if row[0] > 0.0 else -1.0)
+            taken = own != 0.0 and (resting or held == 0.0 or self.policy == 1.0)
+            side = own if taken else held or rest or 1.0
+            # frozen levels are read with an entry only: this one's, should the position close before its turn
+            self._split_row(row, q, side, own if self.frozen != 0.0 and own != 0.0 else side)
+            if taken and not resting and held != own:
+                held = own
+                continue
+            if own != 0.0 and resting:
+                rest = own
+            if not _isnan(row[1]) and row[1] != 0.0:
+                held = 0.0
+
+    def _split_row(self, row, q, side, bracket) -> None:
+        """A waiting row of the delay across a split (design 0020, §6.3): its prices as ``_split`` rescales the
+        pending ones, for a trade on ``side`` (its stop and target for one on ``bracket``)."""
+        row[2] = self._split_arg(row[2], self.stop_mode, q, True if self.trail else self._stop_up(bracket))
+        row[3] = self._split_arg(row[3], self.target_mode, q, self._target_up(bracket))
+        stop_up, target_up = self._stop_up(side), self._target_up(side)
+        # a stop-limit's limit takes its stop's rounding, as the pending one's (`_split`)
+        stop_limit = self.stop_type != 0.0 and self.entry_type != 0.0
+        behind = stop_limit and self._crossed(side, row[6], row[4])
+        row[4] = self._split_arg(row[4], 3.0 if self.entry_type == 2.0 else self.entry_type, q,
+                                 target_up if stop_limit else stop_up)
+        row[5] = self._split_arg(row[5], self.be_mode, q, target_up if self.be_stop else stop_up)
+        j = 6
+        if self.entry_orders:
+            row[6] = self._split_arg(row[6], 3.0 if self.stop_type == 2.0 else self.stop_type, q, target_up)
+            if stop_limit and not behind and self._crossed(side, row[6], row[4]):  # only the stop's rounding did that
+                row[4] = self._price(row[6]) if self.entry_type == 1.0 else row[6]
+            j = 8
+        if self.management:
+            row[j] = self._split_arg(row[j], self.act_mode, q, target_up)
+            row[j + 1] = self._split_arg(row[j + 1], self.off_mode, q, False)  # the floor rounds as a stop does
+
+    def _crossed(self, side, stop_in, limit_in) -> bool:
+        """Whether a stop-limit's limit is on the wrong side of its stop, as ``_place_rest`` compares them (prices)."""
+        s_px = self._price(stop_in) if self.stop_type == 2.0 else stop_in
+        l_px = self._price(limit_in) if self.entry_type == 2.0 else limit_in
+        return l_px < s_px if side > 0.0 else l_px > s_px
+
+    def _delayed(self, args) -> list:
+        """The bar's args with the order args the rules gave ``delay`` bars before; keeps this bar's in the line. A
+        row without prices leaves the line as it is: the broker places no order on one, so the orders waiting keep
+        their turn for the bars with prices."""
+        if any(_isnan(x) for x in args[:4]):
+            return args
+        args = list(args)
+        waiting = self.line[self.d_at]
+        self.line[self.d_at] = [args[p] for p in self.d_pos]
+        self.d_at = (self.d_at + 1) % self.delay
+        for p, v in zip(self.d_pos, waiting):
+            args[p] = v
+        return args
+
+    # --- design 0026: the worst fill (§3.3) -------------------------------------------------
+    def _worst(self, side, raw, h, l):
+        """The price before costs of a fill at the open or at a stop (``side``: +1 a buy): the bar's high for a buy
+        and its low for a sell with the worst fill, else ``raw``."""
+        return raw if not self.worst_fill else (h if side > 0.0 else l)
+
+    def _worst_rest(self, side, raw, h, l):
+        """``_worst`` for a resting entry filled at ``raw``, after ``_rest_fill``: a stop's; a limit's price stays (a
+        stop-limit its gap triggered is one), and a stop-limit's is never past its limit."""
+        if not self.worst_fill or _isnan(self.pend_trigger):
+            return raw
+        px, lim = self._worst(side, raw, h, l), self.pend_limit
+        if side > 0.0:
+            return lim if px > lim else px
+        return lim if px < lim else px
 
     def _pay_dividend(self, d):
         """The bar's cash dividend, ``d`` per share now trading (not 0), after its split and before anything else on the
@@ -5392,6 +5573,9 @@ class Broker:
             d = dividend_cash(args[self.d_arg])
             if d != 0.0:
                 self._pay_dividend(d)
+        if self.delay:  # design 0026, §3.2: on every bar with prices (``_place`` reads them)
+            args = self._late = self._delayed(args)
+            on_close = args[9]
         out = [self.qty, self.avg, self.cash, NAN, NAN, NAN, 0.0, NAN, self.pend, 0.0, self.stop, self.target,
                NAN, self.pend_limit, 0.0]
         if self.two_exits:
@@ -5490,7 +5674,7 @@ class Broker:
         if self.acct:  # design 0037, §3.2 step 0: the evaluation's start or a new day, then a forced flatten
             t_acct = args[self.a_arg]
             late = self._account_roll(t_acct)
-            if self._forced_open(o_close, t_acct, out, late):
+            if self._forced_open(self._worst(-self.qty, o_close, h, l), t_acct, out, late):
                 u_open = 0.0
         if expire:  # design 0038, §3.3: the contract can't be rolled in time: closed at this open, entries stop
             self._expire_open(o, out)
@@ -5514,7 +5698,8 @@ class Broker:
             side = self.pend
             held = self.qty != 0.0
             add = self.scaling and self._adds()  # design 0036, D13: it joins the position
-            closed = add or self.qty == 0.0 or self._close(o_close, REVERSE, out, *self._w(w_open))
+            closed = add or self.qty == 0.0 or self._close(self._worst(-self.qty, o_close, h, l), REVERSE,
+                                                           out, *self._w(w_open))
             if self.acct and held and closed and not add:  # design 0037: a breach on the closing leg cancels it (D5)
                 self._post_fill(o_close)
             if add:
@@ -5527,11 +5712,11 @@ class Broker:
             elif self.acct and closed and self.qty == 0.0 and (self.pend == 0.0 or self._refuse_entry(t_acct)):
                 self.pend = 0.0
             elif closed and self.qty == 0.0:
-                self._open(side, o, out, *self._w(w_open))
+                self._open(side, self._worst(side, o, h, l), out, *self._w(w_open))
                 seg = 0
             else:
                 if closed and self.capacity:  # the close leg filled in part: the new entry is cancelled (D6)
-                    px, valid, _, r, _ = self._request(side, o)
+                    px, valid, _, r, _ = self._request(side, self._worst(side, o, h, l))
                     if valid:
                         out[18] = r
                 self.pend = 0.0
@@ -5549,7 +5734,7 @@ class Broker:
                 raw = NAN  # design 0037: it stays resting, and fills only once entries are allowed again
             w = w_open if raw == o else w_bar  # at the open on a gap (the open reference), else the bar's volume
             if not _isnan(raw):
-                self._open(side, raw, out, *self._w(w))
+                self._open(side, self._worst_rest(side, raw, h, l), out, *self._w(w))
                 seg = 0 if raw == o or not path else path_segment(path, raw)
                 if raw == o:  # filled at the open; a limit filled inside the bar holds nothing across it (D10)
                     u_open = self.qty
@@ -5568,7 +5753,8 @@ class Broker:
                 u_open = 0.0
             brackets = True
         elif self.pend_exit and self.qty != 0.0:
-            if self._close(o_close, REST if resting else EXIT, out, *self._w(w_open)) and self.acct:
+            if self._close(self._worst(-self.qty, o_close, h, l), REST if resting else EXIT, out,
+                           *self._w(w_open)) and self.acct:
                 self._post_fill(o_close)
             u_open = self.qty
         elif self.qty != 0.0 and self.acct:  # design 0037: the brackets with the account level on the path
@@ -5581,7 +5767,7 @@ class Broker:
             stop, is_liq = self.stop, False
             if self.margin:
                 stop, is_liq = self._with_level(side, self.stop)
-            fill, why, at = tv_exit_at(side, o, h, l, stop, self.target, bool(self.tick))
+            fill, why, at = tv_exit_at(side, o, h, l, stop, self.target, bool(self.tick), self.worst_fill)
             if fill is not None:
                 if why == STOP and is_liq:
                     why = LIQUIDATION
@@ -5589,7 +5775,8 @@ class Broker:
                     self._liquidate(fill, out, w_open if fill == o else w_bar)
                 else:
                     # a gap through the level fills at the open; a level crossed inside the bar, at the level
-                    self._close(fill, why, out, *self._w(w_open if fill == o else w_bar))
+                    px = self._worst(-side, fill, h, l) if why == STOP else fill
+                    self._close(px, why, out, *self._w(w_open if fill == o else w_bar))
                 if fill == o:
                     u_open = self._held_after_open()
                 if self.margin and self.capacity and self.qty != 0.0:  # the cap cut it
@@ -5672,6 +5859,8 @@ class Broker:
         out, priced, moc, resting, bar_best, _ = filled
         if not priced:
             return out
+        if self.delay:
+            args = self._late
         _, h, l, c, entry, exit_, stop_in, target_in, limit_in, _, be_in = args[:11]
 
         # 3. the rest (design 0021, D5): an exit due on this bar, or a rest that was pending, that left a
@@ -5840,7 +6029,7 @@ class Broker:
         if why == LIQUIDATION:
             self._liquidate(fill, out, w)
         else:
-            self._close(fill, why, out, *self._w(w))
+            self._close(self._worst(-self.qty, fill, h, l) if why == STOP else fill, why, out, *self._w(w))
         if at_open:
             u_open = self._held_after_open()
         if self.margin and self.capacity and self.qty != 0.0:  # the cap cut it
@@ -5884,7 +6073,8 @@ class Broker:
                 if f0 is not None and path_exit(side, path, seg, start, liq, NAN, hi)[0] is None:
                     fill, why = f0, LIQUIDATION  # only an extreme from before the fill reached it: 0022's rule wins
         if fill is None:
-            fill, why, at = path_exit_at(side, path, seg, start, stop, self.target, hi)
+            walk = worst_exit_at if self.worst_fill else path_exit_at
+            fill, why, at = walk(side, path, seg, start, stop, self.target, hi)
             if fill is not None and why == STOP and is_liq:
                 why = LIQUIDATION
         return fill, why, at
@@ -6810,7 +7000,8 @@ class Broker:
             stop, is_liq = self.stop, False
             if self.margin:
                 stop, is_liq = self._with_level(side, self.stop)
-            fill, why, k = path_exit_at(side, (bar.o, path[1], path[2], bar.o), 0, bar.o, stop, self.target, hi)
+            walked = worst_exit_at if self.worst_fill else path_exit_at
+            fill, why, k = walked(side, (bar.o, path[1], path[2], bar.o), 0, bar.o, stop, self.target, hi)
             if fill is not None and why == STOP and is_liq:
                 why = LIQUIDATION
             return fill, why, (self.target if why == TARGET else stop), k
@@ -6908,6 +7099,8 @@ class Broker:
             if why == LIQUIDATION:
                 self._liquidate(fill, bar.out, w)
             else:
+                if why == STOP:  # design 0026: the worst fill moves the fill, and the check follows it (0037, §9)
+                    fill = self._worst(-side, fill, bar.h, bar.l)
                 self._close(fill, why, bar.out, *self._w(w))
             self._post_fill(fill)
         return (0.0 if at_open else u_open), walk
@@ -6993,6 +7186,11 @@ class Broker:
                 w.f64(x)
         if self.scaling:
             self._save_scaling(w)
+        if self.delay:  # design 0026: the delay's line, where its next row goes, then its rows as they are held
+            w.f64(float(self.d_at))
+            for row in self.line:
+                for v in row:
+                    w.f64(v)
 
     def _series_fields(self) -> list:
         return [j for j, k in enumerate(self.kinds) if k in (1.0, 2.0)]
@@ -7046,6 +7244,12 @@ class Broker:
             r.check(self.t_pend in (-1.0, 0.0, 1.0), "a broker's pending side out of range")
         if self.scaling:
             self._load_scaling(r)
+        if self.delay:
+            at = r.f64()
+            r.check(0.0 <= at < self.delay and at == math.floor(at) and math.copysign(1.0, at) > 0.0,  # as Rust: not -0.0
+                    "a broker's delay line out of range")
+            self.d_at = int(at)
+            self.line = [[r.f64() for _ in self.d_pos] for _ in range(self.delay)]
 
     _MARGIN_STATE = ("i_l", "i_s", "m_l", "m_s")  # the rates read at the last close
     _FINANCING_STATE = ("fin", "t_prev", "g_skip", "cum_funding", "cum_borrow", "cum_carry")

@@ -165,16 +165,23 @@ pub enum Kind {
     Scaling,
     /// A panel strategy with a scaling broker per lane and the account totals (IR 31).
     PanelScaling,
+    /// A strategy whose broker has design 0026's stresses (IR 33): bits 5 (the worst fill) and 6 (the delay, 1 to 64
+    /// bars) of the flag word, one or both, and capacity, splits, margin, financing, entry orders, percent costs and
+    /// trade management now and then.
+    Stressed,
+    /// A panel strategy with a stressed broker per lane and the account totals (IR 33).
+    PanelStressed,
 }
 
-pub const KINDS: [Kind; 31] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy, Kind::Portfolio,
+pub const KINDS: [Kind; 33] = [Kind::Signal, Kind::Strategy, Kind::Panel, Kind::PanelStrategy, Kind::Portfolio,
                                Kind::Timeframe, Kind::PanelTimeframe, Kind::Rolling, Kind::PanelRolling,
                                Kind::Capacity, Kind::PanelCapacity, Kind::Margin, Kind::PanelMargin,
                                Kind::EntryOrders, Kind::PanelEntryOrders, Kind::Operators, Kind::PanelOperators,
                                Kind::PanelResearch,
                                Kind::PercentCosts, Kind::PanelPercentCosts, Kind::Management, Kind::PanelManagement,
                                Kind::CostSeries, Kind::PanelCostSeries, Kind::Account, Kind::Sizing, Kind::PanelSizing,
-                               Kind::TradeState, Kind::PanelTradeState, Kind::Scaling, Kind::PanelScaling];
+                               Kind::TradeState, Kind::PanelTradeState, Kind::Scaling, Kind::PanelScaling,
+                               Kind::Stressed, Kind::PanelStressed];
 
 /// Where `random_rows` starts an IR 12 golden (15 January 2024): inside every golden's calendar.
 const GOLDEN_TF_T0: f64 = 1.7052768e15;
@@ -232,6 +239,8 @@ struct Gen<'a> {
     series: bool,
     /// Brokers have account rules (IR 25, design 0037 phase 2).
     account: bool,
+    /// Brokers have a delay or the worst fill (IR 33, design 0026 phase 2).
+    stressed: bool,
     /// Brokers have sizing (IR 29, design 0036 phase 3).
     sizing: bool,
     /// Brokers have scaling (IR 31, design 0036 phase 5).
@@ -451,7 +460,7 @@ impl Gen<'_> {
     /// open reference). Returns its first node and its output count.
     fn broker(&mut self, args: &[usize]) -> (usize, usize) {
         if self.margin || self.entry_orders || self.percent || self.management || self.series || self.account
-            || self.sizing || self.trade.is_some() || self.scaling {
+            || self.sizing || self.trade.is_some() || self.scaling || self.stressed {
             return self.margin_broker(args);
         }
         if self.capacity {
@@ -547,9 +556,15 @@ impl Gen<'_> {
             65536 | [0, 0, 8, 128, 128, 256, 512, 640, 256, 2048, 16384, 17024][self.rng.below(12)]
         } else if self.sizing {
             16384 | [0, 0, 1, 4, 8, 128, 129, 256, 512, 640, 1024, 132][self.rng.below(12)]
+        } else if self.stressed && !self.account {
+            let stress = [32, 64, 96][self.rng.below(3)];
+            stress | [0, 0, 1, 2, 4, 8, 12, 128, 131, 256, 512, 640, 642, 513][self.rng.below(14)]
         } else if self.account {
             // never with capacity (refused) or cost series (their timetable would come before the calendar table)
-            2048 | [0, 0, 4, 8, 12, 128, 256, 512, 640, 136][self.rng.below(10)]
+            // design 0026's stresses now and then: then the program is IR 33
+            let stress = [0, 0, 0, 32, 64, 96][self.rng.below(6)];
+            self.stressed |= stress != 0; // the program may have two brokers
+            2048 | stress | [0, 0, 4, 8, 12, 128, 256, 512, 640, 136][self.rng.below(10)]
         } else if self.series {
             // now and then with trade management too (design 0036 phase 2's block before this one's)
             1024 | [0, 0, 256, 1, 4, 128, 257, 384, 512, 640, 516][self.rng.below(11)]
@@ -572,6 +587,11 @@ impl Gen<'_> {
                 Some(t) => t.capacity,
                 None => [self.any(), self.any(), self.any()],
             });
+        }
+        if flags & 2 != 0 {
+            // the bar's split: 2-for-1 or 1-for-2 by any node, none where it is NaN
+            let (up, down, by) = (self.push("const 0 1 2.0".into()), self.push("const 0 1 0.5".into()), self.any());
+            extra.push(self.push(format!("where 3 {by} {up} {down} 0")));
         }
         if flags & 4 != 0 {
             extra.extend([self.any(), self.any()]);
@@ -718,6 +738,9 @@ impl Gen<'_> {
             };
             block.extend([*r.pick(&[0.0, 0.05, 4.0]), *r.pick(&[0.0, 0.1]), funding, every, bar]
                 .map(|v| format!("{v:?}")));
+        }
+        if flags & 64 != 0 {
+            block.push(r.pick(&["1.0", "2.0", "5.0", "64.0"]).to_string());
         }
         if flags & 128 != 0 {
             block.extend([stop_type as f64, *r.pick(&[0.0, 1.0, 2.0, 3.0, 65_536.0])].map(|v| format!("{v:?}")));
@@ -1082,7 +1105,7 @@ impl Gen<'_> {
 }
 
 /// A random valid program of `kind` (IR 7, IR 8 for a panel strategy, IR 9
-/// for a portfolio, IR 10 with a broker that has two exit slots, IR 11 with a portfolio on a tick grid, IR 12 or 13 with timeframes, IR 14 with design 0019's rolling ops, IR 15 with capacity brokers, IR 16 with margin and financing brokers, IR 19 with entry-orders brokers, IR 20 with design 0040's operators, IR 21 with percent-costs brokers, IR 22 with trade-management brokers, IR 29 with sizing brokers, IR 30 with a `trade` node, IR 31 with scaling brokers, IR 32 with design 0024's cross-sectional ops). Its inputs are numbered values, then a timestamp `t`; a
+/// for a portfolio, IR 10 with a broker that has two exit slots, IR 11 with a portfolio on a tick grid, IR 12 or 13 with timeframes, IR 14 with design 0019's rolling ops, IR 15 with capacity brokers, IR 16 with margin and financing brokers, IR 19 with entry-orders brokers, IR 20 with design 0040's operators, IR 21 with percent-costs brokers, IR 22 with trade-management brokers, IR 29 with sizing brokers, IR 30 with a `trade` node, IR 31 with scaling brokers, IR 32 with design 0024's cross-sectional ops, IR 33 with stressed brokers). Its inputs are numbered values, then a timestamp `t`; a
 /// strategy's and a portfolio's are `open`, `high`, `low`, `close`, then `t`.
 pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let capacity = matches!(kind, Kind::Capacity | Kind::PanelCapacity);
@@ -1095,13 +1118,14 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let sizing = matches!(kind, Kind::Sizing | Kind::PanelSizing);
     let scaling = matches!(kind, Kind::Scaling | Kind::PanelScaling);
     let trade = matches!(kind, Kind::TradeState | Kind::PanelTradeState) || (scaling && rng.below(3) == 0);
+    let stressed = matches!(kind, Kind::Stressed | Kind::PanelStressed);
     let strategy = matches!(kind, Kind::Strategy | Kind::PanelStrategy | Kind::Portfolio) || capacity || margin
-        || entry_orders || percent || management || series || account || sizing || trade || scaling;
+        || entry_orders || percent || management || series || account || sizing || trade || scaling || stressed;
     let panel = matches!(kind, Kind::Panel | Kind::PanelStrategy | Kind::Portfolio | Kind::PanelTimeframe
                                | Kind::PanelRolling | Kind::PanelCapacity | Kind::PanelMargin | Kind::PanelEntryOrders
                                | Kind::PanelOperators | Kind::PanelPercentCosts | Kind::PanelManagement
                                | Kind::PanelCostSeries | Kind::PanelSizing | Kind::PanelTradeState
-                               | Kind::PanelScaling | Kind::PanelResearch);
+                               | Kind::PanelScaling | Kind::PanelResearch | Kind::PanelStressed);
     let rolling = matches!(kind, Kind::Rolling | Kind::PanelRolling);
     // percent costs with design 0040's operators now and then: both in one IR 21 program
     let operators = matches!(kind, Kind::Operators | Kind::PanelOperators) || percent;
@@ -1111,7 +1135,7 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
     let mut g = Gen { rng, lines: Vec::new(), n: 0, time_node: n_values, panel, two_exits: false, ticked: false, tf,
                       fresh: false, tables: Vec::new(), n_tables: 0, node_line: Vec::new(), rolling, operators,
                       research: kind == Kind::PanelResearch,
-                      capacity, margin, entry_orders, percent, management, series, account, sizing, scaling, trade: None };
+                      capacity, margin, entry_orders, percent, management, series, account, sizing, scaling, stressed, trade: None };
     for c in 0..=n_values {
         g.push(format!("input 0 1 {c}.0"));
     }
@@ -1147,7 +1171,8 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         let mut outs: Vec<usize> = (b..b + n_out).collect();
         if matches!(kind, Kind::PanelStrategy | Kind::PanelCapacity | Kind::PanelMargin | Kind::PanelEntryOrders
                           | Kind::PanelPercentCosts | Kind::PanelManagement | Kind::PanelCostSeries
-                          | Kind::PanelSizing | Kind::PanelTradeState | Kind::PanelScaling) {
+                          | Kind::PanelSizing | Kind::PanelTradeState | Kind::PanelScaling
+                          | Kind::PanelStressed) {
             let (e1, e2) = (g.nan_const(), g.nan_const());
             let sleeves = 1 + g.rng.below(6);
             outs.push(g.push(format!("cs_account 3 {} {e1} {e2} 2 {sleeves}.0 10000.0", b + 3)));
@@ -1163,6 +1188,8 @@ pub fn random_program(rng: &mut Rng, kind: Kind) -> String {
         outs
     };
     let version = match kind {
+        Kind::Stressed | Kind::PanelStressed => 33,
+        Kind::Account if g.stressed => 33,
         Kind::PanelResearch => 32,
         Kind::Scaling | Kind::PanelScaling => 31,
         Kind::TradeState | Kind::PanelTradeState => 30,

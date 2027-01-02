@@ -104,6 +104,7 @@ class Compatibility(unittest.TestCase):
     CHANGED |= {f"p1_explain_W0{c}" for c in (930, 931, 932, 933)}  # and the data checks' say that a signal skips them
     # design 0036's phase 5 adds a paragraph to each: test_scaling checks the rest
     CHANGED |= {"p1_explain_W0232", "p1_explain_W0405"}
+    CHANGED |= {"p1_explain_W0923"}  # design 0026's phases 2 and 4: the stresses it listed as not built now run
 
     def test_everything_recorded_before_this_phase_is_unchanged(self):
         import futures_rust_compat

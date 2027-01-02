@@ -94,8 +94,11 @@ use crate::stream::run_row;
 /// `cs_quantile`, `cs_std`, `cs_winsorize` and `cs_bucket`, with the three
 /// args of every `cs_*` op, and `cs_reg`, a regression with
 /// `(y, by, among, absorb, x1 .. xp)`.
+/// IR 33 adds design 0026's stresses to the broker's flag
+/// word (`broker::STRESSED_VERSION`): bit 5, the worst fill, with nothing of
+/// its own, and bit 6, the delay, with one param (its bars).
 pub(crate) const MIN_VERSION: u32 = 1;
-pub(crate) const MAX_VERSION: u32 = 32;
+pub(crate) const MAX_VERSION: u32 = 33;
 
 /// The first version with `CS_RESEARCH_OPS` (design 0024, phase 3).
 pub(crate) const CS_RESEARCH_VERSION: u32 = 32;
@@ -1733,7 +1736,9 @@ fn tick_scale(op: &str, p: &str, q: &str, ln: usize) -> Res<TickScale> {
 /// series); and bit 3, financing (IR 16): 5 more params (borrow, carry,
 /// funding, the funding interval and the bar length) and 3 more args (`t`, the
 /// borrow and funding series); bit 4, cash dividends (design 0020 phase 4, IR 28): no params and 1 more arg (the
-/// bar's `_cash`); bit 7, entry orders (design 0036, IR 19): 2
+/// bar's `_cash`); bit 5, the worst fill (design 0026, IR 33): no
+/// params or args; bit 6, the delay (design 0026, IR 33): 1 more param (its
+/// bars) and no arg; bit 7, entry orders (design 0036, IR 19): 2
 /// more params (the stop type and `expire`) and 2 more args (the stop level
 /// and `cancel`); bit 8, percent costs (design 0039, IR 21): 4 more params
 /// (the slippage and half-spread fractions, the off-grid constant slippage and
@@ -1782,6 +1787,12 @@ fn make_flagged_broker(args: &[usize], tokens: &[&str], version: u32, ln: usize,
         rest = more;
     }
     blocks.dividend = flags & broker::FLAG_DIVIDEND != 0; // design 0020, phase 4: no params, one arg (`_cash`)
+    blocks.worst_fill = flags & broker::FLAG_WORST_FILL != 0; // design 0026: no params, args or outputs
+    if flags & broker::FLAG_DELAY != 0 {
+        let (mine, more) = rest.split_at(broker::DELAY_PARAMS);
+        blocks.delay = Some(broker::DelayLine::new(mine[0]).map_err(|e| perr(ln, e))?);
+        rest = more;
+    }
     if flags & broker::FLAG_ENTRY_ORDERS != 0 {
         let (mine, more) = rest.split_at(broker::ENTRY_ORDERS_PARAMS);
         blocks.entry_orders = Some(broker::EntryOrders::new(mine).map_err(|e| perr(ln, e))?);

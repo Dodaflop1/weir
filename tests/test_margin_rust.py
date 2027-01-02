@@ -301,8 +301,8 @@ class FlagWord(unittest.TestCase):
     def test_bits_this_engine_doesnt_run(self):
         for word, needs in (("14", "bit 1, split adjustment (design 0020), needs IR 18"),
                             ("28", f"bit 4, cash dividends (design 0020), needs IR {DIVIDENDS_IR_VERSION}"),
-                            ("44", "bit 5, worst fill (design 0026), isn't in any IR"),
-                            ("76", "bit 6, delay (design 0026), isn't in any IR"),
+                            ("44", "bit 5, worst fill (design 0026), needs IR 33"),
+                            ("76", "bit 6, delay (design 0026), needs IR 33"),
                             ("140", "bit 7, entry orders (design 0036), needs IR 19"),
                             ("268", "bit 8, percent costs (design 0039), needs IR 21"),
                             ("524", "bit 9, trade management (design 0036), needs IR 22"),

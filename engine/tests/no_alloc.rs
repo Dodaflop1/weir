@@ -470,7 +470,7 @@ fn each_kind_is_covered() {
     let mut seen = std::collections::BTreeSet::new();
     let (mut two_exits, mut fresh, mut capacity, mut margin, mut entry_orders, mut percent, mut management) =
         (0, 0, 0, 0, 0, 0, 0);
-    let (mut series, mut timetables, mut account, mut flatby, mut sizing, mut trade, mut scaling) = (0, 0, 0, 0, 0, 0, 0);
+    let (mut series, mut timetables, mut account, mut flatby, mut sizing, mut trade, mut scaling, mut stressed) = (0, 0, 0, 0, 0, 0, 0, 0);
     for i in 0..44 * KINDS.len() {
         let text = random_program(&mut rng, KINDS[i % KINDS.len()]);
         two_exits += usize::from(text.starts_with("weir-ir 10\n")); // brokers with two exit slots (design 0016)
@@ -482,10 +482,13 @@ fn each_kind_is_covered() {
         series += usize::from(text.starts_with("weir-ir 23\n")); // cost series (design 0039, IR 23)
         timetables += usize::from(text.contains("\ntimetable 0 ")); // and their timetables
         management += usize::from(text.starts_with("weir-ir 22\n")); // trade management (design 0036, IR 22)
-        account += usize::from(text.starts_with("weir-ir 25\n")); // account rules (design 0037, IR 25)
         sizing += usize::from(text.starts_with("weir-ir 29\n")); // sizing (design 0036, IR 29)
         trade += usize::from(text.starts_with("weir-ir 30\n")); // trade state (design 0036, IR 30)
         scaling += usize::from(text.starts_with("weir-ir 31\n")); // scaling (design 0036, IR 31)
+        let late = text.starts_with("weir-ir 33\n"); // a delay or the worst fill (design 0026, IR 33)
+        stressed += usize::from(late);
+        // account rules (design 0037, IR 25), under design 0026's stresses now and then
+        account += usize::from(text.starts_with("weir-ir 25\n") || (late && text.contains("\ncalendar ")));
         flatby += usize::from(text.contains("\nflatby 0 ")); // and their flat-by tables (`flat_by="HH:MM"`)
         for line in text.lines() {
             if let Some(op) = line.split_whitespace().next() {
@@ -506,6 +509,7 @@ fn each_kind_is_covered() {
     assert!(account >= 20, "only {account} generated programs have a broker with account rules");
     assert!(sizing >= 20, "only {sizing} generated programs have a sizing broker");
     assert!(trade >= 20, "only {trade} generated programs have a `trade` node");
+    assert!(stressed >= 40, "only {stressed} generated programs have a delay or the worst fill");
     assert!(flatby >= 5, "only {flatby} generated programs have a flat-by table");
     for op in ["scan", "trsum", "trstd", "trmax", "tema", "broker", "cs_rank", "cs_account", "portfolio", "irsum", "p2t", "lag",
                "rstd", "rmin", "cs_quantile", "cs_std", "cs_winsorize", "cs_bucket", "cs_reg"] {

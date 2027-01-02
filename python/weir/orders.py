@@ -117,7 +117,9 @@ _STATE["broker"] = lambda params: (12 + engine_py.broker_capacity(params)  # 002
                                    + (7 - engine_py.broker_management(params))  # its phase 4: the trade's values
                                    * engine_py.broker_trade(params)
                                    # its phase 5: the entries, the part, the first entry's values, then per leg
-                                   + (8 + 5 * (engine_py.broker_legs(params) - 1)) * engine_py.broker_scaling(params))
+                                   + (8 + 5 * (engine_py.broker_legs(params) - 1)) * engine_py.broker_scaling(params)
+                                   + (1 + engine_py.broker_delay(params) * len(engine_py.broker_order_args(params))
+                                      if engine_py.broker_delay(params) else 0))  # 0026: the delay's line
 EXIT_REASONS = {1.0: "stop", 2.0: "target", 3.0: "exit", 4.0: "reverse", 5.0: "close", 6.0: "rest",
                 7.0: "liquidation", 8.0: "account", 9.0: "flat_time", 11.0: "expiry"}
 OHLC = ("open", "high", "low", "close")
@@ -1245,7 +1247,7 @@ class Strategy(Signal):
                  funding_every=None, bar=None, account_rules=None, annotation_locals=None, restated=None,
                  futures=None, splits=False, dividends=None, roll_costs=None, roll_fill="legs", size_at="fill", lot=None,
                  _entries_from_data=False,
-                 _resolved_signature=None, _cost_scale=1.0, _costs_x=1.0):
+                 _resolved_signature=None, _cost_scale=1.0, _costs_x=1.0, _delay=0, _worst_fill=False):
         _whole_contract_limit(futures, account_rules, name or fn.__name__)
         _roll_options(futures, roll_costs, roll_fill, margin, name or fn.__name__, capacity,
                       [n for n, v in (("borrow_pct", borrow_pct), ("cash_pct", cash_pct),
@@ -1304,6 +1306,7 @@ class Strategy(Signal):
         self.costs_used = self.costs
         self._cost_scale = float(_cost_scale)
         self._costs_x = float(_costs_x)  # design 0026: the stress on the rules' own `Orders(costs=)` constants
+        self._delay, self._worst_fill = int(_delay), bool(_worst_fill)  # design 0026: broker flag bits 6 and 5
         self._costs_clock = False  # the rules' Orders(costs=) has a timetable: compiled again with a clock
         self.capital = float(capital)
         self._restated_arg = restated
@@ -1851,6 +1854,8 @@ class Strategy(Signal):
                  | (engine_py.FLAG_MARGIN if self.margin is not None else 0)
                  | (engine_py.FLAG_FINANCING if self._financing_params is not None else 0)
                  | (engine_py.FLAG_DIVIDEND if cash is not None else 0)
+                 | (engine_py.FLAG_WORST_FILL if self._worst_fill else 0)
+                 | (engine_py.FLAG_DELAY if self._delay else 0)
                  | (engine_py.FLAG_ENTRY_ORDERS if stop_type != 0.0 or expire != 0.0 or cancel is not None else 0)
                  | (engine_py.FLAG_PERCENT_COSTS if percent else 0)
                  | (engine_py.FLAG_MANAGEMENT if fill_bar or trailing or be_stop else 0)
@@ -1898,6 +1903,7 @@ class Strategy(Signal):
                                (engine_py.FLAG_MARGIN, self._margin_params),
                                (engine_py.FLAG_FINANCING, self._financing_params),
                                (engine_py.FLAG_DIVIDEND, ()),
+                               (engine_py.FLAG_DELAY, (float(self._delay),)),  # design 0026: its bars
                                (engine_py.FLAG_ENTRY_ORDERS, entry_block),
                                (engine_py.FLAG_PERCENT_COSTS, percent),
                                (engine_py.FLAG_MANAGEMENT, management_block),
@@ -1921,6 +1927,8 @@ class Strategy(Signal):
             broker_args += (self._trade._node,)
         if scaled:
             broker_args += scaled[1]
+        if (self._delay or self._worst_fill) and (linked or scaled or flags & engine_py.FLAG_SIZING):
+            raise ValueError(engine_py.STRESSED_PLACEMENT)
         # "reverse" with a market-on-close argument: a second exit slot (design 0016, D3); each flag adds outputs
         names = engine_py.broker_output_names(params)
         floats = FLOAT_PRICES | {"avg_price"} if scaled else FLOAT_PRICES  # a scaling broker's average is a price
@@ -2155,29 +2163,40 @@ class Strategy(Signal):
                         _entries_from_data=True, size_at=self.size_at, lot=self.lot,
                         roll_costs=self.roll_costs, roll_fill=self.roll_fill,
                         _resolved_signature=self._resolved_signature, _cost_scale=self._cost_scale,
-                        _costs_x=self._costs_x)
+                        _costs_x=self._costs_x, _delay=self._delay, _worst_fill=self._worst_fill)
 
-    def _stressed(self, costs_x=1) -> "Strategy":
+    def _stressed(self, costs_x=1, delay=0, worst_fill=False, capacity=None) -> "Strategy":
         """Design 0026, D3: the same rules under a stress on the broker alone. ``costs_x`` multiplies every
         constant cost (``Costs._scaled``) and, through the broker's ``scale``, every cost series and timetable,
         whether the costs are the decorator's or the rules' ``Orders(costs=)``, and a futures strategy's
-        ``roll_costs`` (design 0026, §12). The rule nodes are the baseline's, node for node; only the broker line
-        differs. Carried through ``with_entries()``. The delay, worst-fill and volume-cap stresses come with their
-        phases."""
+        ``roll_costs`` (design 0026, §12). ``delay``: every order reaches the broker that many bars later (D4;
+        added to a delay the strategy already has). ``worst_fill``: market orders and stops fill at the bar's
+        worst price (D6; a backtest only: ``live()`` and ``save()`` refuse it). ``capacity``: design 0021's volume
+        cap, in place of the strategy's own (D9); it needs a ``volume`` input. The rule nodes are the baseline's,
+        node for node; only the broker line differs, and with a cap the strategy didn't have, the open reference
+        the broker then reads and the bar's volume among the outputs. Carried through ``with_entries()``."""
         if isinstance(costs_x, bool) or not isinstance(costs_x, (int, float, np.integer, np.floating)) \
                 or not 0 < costs_x < math.inf:
             raise ValueError(f"costs_x must be a finite number above 0, not {costs_x!r}")
+        if isinstance(delay, bool) or not isinstance(delay, (int, np.integer)) or \
+                not 0 <= delay + self._delay <= engine_py.MAX_DELAY:
+            raise ValueError(f"delay must be a whole number of bars from 0 to {engine_py.MAX_DELAY}, not {delay!r}")
+        worst_fill = bool(worst_fill) or self._worst_fill
+        if self.futures is not None and (delay or worst_fill):
+            raise ValueError(engine_py.STRESSED_ROLL)
         k = float(costs_x)
         roll_costs = self.roll_costs._scaled(k) if isinstance(self.roll_costs, Costs) else self.roll_costs
         return Strategy(self.fn, self.name, fills=self.fills, size=self._given_size, costs=self.costs._scaled(k),
-                        capital=self.capital, sleeves=self.sleeves, capacity=self.capacity, margin=self.margin,
+                        capital=self.capital, sleeves=self.sleeves,
+                        capacity=self.capacity if capacity is None else capacity, margin=self.margin,
                         borrow_pct=self.borrow_pct, cash_pct=self.cash_pct, funding_pct=self.funding_pct,
                         funding_every=self.funding_every, bar=self.bar, account_rules=self.account_rules,
                         annotation_locals=self._annotation_locals, restated=self._restated_arg, futures=self.futures,
                         splits=self.splits, dividends=self.dividends, roll_costs=roll_costs, roll_fill=self.roll_fill,
                         size_at=self.size_at, lot=self.lot,
                         _entries_from_data=self._entries_from_data, _resolved_signature=self._resolved_signature,
-                        _cost_scale=self._cost_scale * k, _costs_x=self._costs_x * k)
+                        _cost_scale=self._cost_scale * k, _costs_x=self._costs_x * k,
+                        _delay=self._delay + int(delay), _worst_fill=worst_fill)
 
     def with_futures(self, futures) -> "Strategy":
         """The same rules on another futures chain (design 0038, §5.1): ``momentum.with_futures(Futures(MNQ,
@@ -2376,6 +2395,10 @@ class Strategy(Signal):
             raise ValueError(f"`{self.name}` has Capacity(open_from=\"fill_bar\"), which caps fills at the open by "
                              "volume that trades after the open: a backtest-only lookahead no live process can trade "
                              "(design 0021, D1). Use the default open_from=\"decision\" live")
+        if self._worst_fill:
+            raise ValueError(f"`{self.name}` fills at each bar's worst price, which is known only when the bar has "
+                             "closed: a bound for a backtest, not a rule a live process can trade (design 0026, D6). "
+                             "Run the strategy itself live")
         program = self._program(_engine(engine, self.ir))
         if universe is not None:
             if not self.sleeves:
@@ -3275,6 +3298,23 @@ def _raw_price(slot, reason, side, o, c, lv) -> float:
     return o if hit is not None else level
 
 
+def _worst_raw(slot, reason, side, raw, o, h, l, lv) -> float:
+    """``_raw_price``'s ``raw`` under the worst fill (design 0026, §3.3; ``Broker._worst`` and ``_worst_rest``): the
+    bar's high for a buy and its low for a sell, for a fill at the open or at a stop; a stop-limit's never past its
+    limit. A limit, a target, a market-on-close and a liquidation keep theirs."""
+    lim, trig = lv[2:4]
+    worst = h if side > 0.0 else l
+    if slot == 1:
+        if trig != trig:
+            return raw if lim == lim else worst  # a limit, or a market entry
+        if lim != lim:
+            return worst
+        if o > lim if side > 0.0 else o < lim:
+            return raw  # a stop-limit its gap triggered: a limit
+        return min(worst, lim) if side > 0.0 else max(worst, lim)
+    return worst if reason in (engine_py.EXIT, engine_py.REVERSE, engine_py.REST, engine_py.STOP) else raw
+
+
 def _replay_fill(br, slot, q, fill) -> None:
     """Replays one fill of ``q`` units at ``fill`` (after costs, in the broker's units) on a scratch broker's
     position, average and cash, as the broker made it: an entry (``slot`` 1) opens the position, an exit adds its
@@ -3408,6 +3448,9 @@ class _Impacts:
             money = None
             if raw == raw:
                 at_open = _at_open(slot, reason, raw, o) and (start == o or not liq)
+                event = raw  # where the bar's path reached the order: the worst fill prices it elsewhere
+                if br.worst_fill:
+                    raw = _worst_raw(slot, reason, side, raw, o, self.kept.high[t], self.kept.low[t], lv)
                 imp = br._impact(raw, w_open if at_open else w_bar, u)
                 got, _ = br._impact_price(raw, side, imp)
                 if br._price(got) == px:
@@ -3420,8 +3463,8 @@ class _Impacts:
             self.read.append((raw, w_open if at_open else w_bar, u))
             # replay the fill on the broker's state: the next liquidation level reads it
             _replay_fill(br, slot, q, px if self.tick is None else self.units(px))
-            if raw != o and (slot == 1 or reason in (engine_py.STOP, engine_py.TARGET)):
-                start = raw  # what is left after a cut bracket is liquidated on the path from its fill on
+            if event != o and (slot == 1 or reason in (engine_py.STOP, engine_py.TARGET)):
+                start = event  # what is left after a cut bracket is liquidated on the path from its fill on
         if total != b["impact"][t]:
             raise ValueError(f"res.costs(): the impacts of bar {t}'s fills sum to {total!r}, not the broker's "
                              f"{b['impact'][t]!r}; this is a bug in Weir")
@@ -3665,12 +3708,14 @@ class _Kept:
     """What ``res.costs()`` keeps of a run's inputs for a capacity strategy without percent costs (``_Impacts``):
     copies of the open and close, in the broker's units (tick counts on a grid); with a margin series, the
     broker's margin args as it read them (initial, maintenance) and whether it stepped each bar; and for a live
-    warmup, the live state it started from (``_Seed``). One instrument's rows, or a panel's long rows."""
+    warmup, the live state it started from (``_Seed``); with design 0026's worst fill, the high and low too. One
+    instrument's rows, or a panel's long rows."""
 
-    __slots__ = ("open", "close", "initial", "maintenance", "stepped", "seed", "stale", "replay", "_replayed")
+    __slots__ = ("open", "close", "high", "low", "initial", "maintenance", "stepped", "seed", "stale", "replay", "_replayed")
 
     def __init__(self, open_, close, margin=None, seed=None, stale=False, replay=None):
         self.open, self.close = open_, close
+        self.high = self.low = None
         self.initial, self.maintenance, self.stepped = margin if margin is not None else (None, None, None)
         self.seed = seed
         # a margin series computed with an operator with memory, on a warmup that continues another: the args
@@ -3693,6 +3738,7 @@ class _Kept:
         replay = None if self.replay is None else (lambda: self._lane_args(name))
         out = _Kept(cut(self.open), cut(self.close), None, None if self.seed is None else self.seed.lane(name),
                     self.stale, replay)
+        out.high, out.low = cut(self.high), cut(self.low)
         out.initial, out.maintenance, out.stepped = cut(self.initial), cut(self.maintenance), cut(self.stepped)
         return out
 
@@ -3855,6 +3901,13 @@ def kept_prices(strategy, columns, layout=None, engine=None, seed=None, feed=Non
     those copies the way the warmup fed it."""
     if not _keeps_prices(strategy):
         return None
+    kept = _kept_prices(strategy, columns, layout, engine, seed, feed)
+    if strategy._worst_fill:
+        kept.high, kept.low = (np.array(columns[k], dtype=float) for k in ("high", "low"))
+    return kept
+
+
+def _kept_prices(strategy, columns, layout, engine, seed, feed) -> _Kept:
     o, c = (np.array(columns[k], dtype=float) for k in ("open", "close"))
     if _margin_constants(strategy.ir) is not None or engine_py.FLAG_MARGIN not in _broker_blocks(strategy.ir):
         return _Kept(o, c, seed=seed)
@@ -3899,7 +3952,7 @@ def long_prices(strategy, long, layout=None, engine=None, seed=None, feed=None):
         return None
     types = dict(strategy.inputs)
     cols = {}
-    for k in ("open", "close"):
+    for k in ("open", "close") + (("high", "low") if strategy._worst_fill else ()):
         a = np.asarray(long.src[k], dtype=float)
         cols[k] = ticks.tick_counts(a, types[k].tick, k) if types[k].tick is not None else a
     return kept_prices(strategy, cols, layout, engine, seed, feed)
@@ -3936,6 +3989,13 @@ def _excursion_inputs(strategy, layout, bars, seed=None, feed=None) -> dict:
     if engine_py.FLAG_ROLL in blocks:  # design 0038: the roll's factor, the old contract's open, the expiry flag
         a = blocks[engine_py.FLAG_ROLL][1]
         positions += [a, a + 1, a + 2]
+    n_rolled = len(positions)
+    delay = engine_py.FLAG_DELAY in blocks
+    if delay:  # design 0026: the order args as the rules give them, and the split the waiting ones cross
+        params = next(n for n in ir.nodes if n.op == "broker").params
+        waits = (0, 1, 2, 3) + engine_py.broker_order_args(params) + ((blocks[engine_py.FLAG_SPLIT][1],)
+                                                                      if engine_py.FLAG_SPLIT in blocks else ())
+        positions += waits
     cols, sub = _broker_arg_values(ir, layout, tuple(positions))
     index = layout.index if layout.long is None else layout.long.index
     if cols.shape[1] != len(bars):
@@ -3951,10 +4011,53 @@ def _excursion_inputs(strategy, layout, bars, seed=None, feed=None) -> dict:
             cols = np.empty_like(cols)
             for j, name in enumerate(layout.g.lanes):
                 cols[:, layout.g.lane_rows(j)] = got[name]
+    if delay:
+        cols = np.array(cols, dtype=float)
+        lanes = ([(None, slice(None))] if layout.long is None
+                 else [(name, layout.g.lane_rows(j)) for j, name in enumerate(layout.g.lanes)])
+        for name, rows in lanes:
+            start = seed if seed is None or name is None else seed.lane(name)
+            late = _delayed_args(ir, cols[n_rolled:, rows], waits, bars.iloc[rows], start)
+            for k, p in enumerate(positions[:n_own]):
+                if p in late:
+                    cols[k, rows] = late[p]
+        cols = cols[:n_rolled]
     out = dict(zip(excursions.ARGS[:5], cols[4:9]), ohlc=cols[:4],
                margin=(cols[n_own - 2], cols[n_own - 1]) if series else None,
                roll=tuple(cols[n_own:]) if engine_py.FLAG_ROLL in blocks else None)
     out["stop_level"] = cols[9] if engine_py.FLAG_ENTRY_ORDERS in blocks else np.full(cols.shape[1], math.nan)
+    return out
+
+
+def _delayed_args(ir, values, positions, bars, seed) -> dict:
+    """The order args a delayed broker (design 0026, §3.2) read on each row of one instrument, by their position in
+    its arg list, from what the rules gave (``values``, a row per one of ``positions``): the broker's own delay line,
+    from the state a warmup started from (``seed``). ``bars``: the instrument's result, whose position and orders at
+    each close say on which side a waiting level goes back on a tick grid after a split."""
+    bi = next(i for i, n in enumerate(ir.nodes) if n.op == "broker")
+    br = engine_py.Broker(ir.nodes[bi].params, overflow=engine_py._Overflow())
+    if seed is not None:
+        was = seed.kernels()[bi]
+        br.line, br.d_at = [list(row) for row in was.line], was.d_at
+        br.qty, br.pend, br.pend_exit = was.qty, was.pend, was.pend_exit
+        br.pend_limit, br.pend_trigger = was.pend_limit, was.pend_trigger
+    qty, pend, out_next, limit_, trigger = (
+        bars[k].to_numpy(dtype=float) if k in bars else np.full(len(bars), math.nan)
+        for k in ("position", "next_entry", "next_exit", "entry_limit", "entry_stop"))
+    args = [math.nan] * (max(positions) + 1)
+    out = {p: np.empty(values.shape[1]) for p in br.d_pos}
+    for t in range(values.shape[1]):
+        for p, v in zip(positions, values[:, t]):
+            args[p] = v
+        if br.split:
+            q = engine_py.split_ratio(args[br.q_arg])
+            if q != 1.0:
+                br._split_line(q)
+        read = br._delayed(args)
+        for p, column in out.items():
+            column[t] = read[p]
+        br.qty, br.pend, br.pend_exit = qty[t], pend[t], out_next[t] != 0.0
+        br.pend_limit, br.pend_trigger = limit_[t], trigger[t]
     return out
 
 

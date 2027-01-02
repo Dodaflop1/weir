@@ -1041,6 +1041,7 @@ RESCALED = {
     "leg_qty": "units, back to whole lots (design 0036, phase 5)", "leg_levels": "levels (design 0036, phase 5)",
     "pend_levels": "raw levels, by their modes (design 0036, phase 5)",
     "part_qty": "units, back to whole lots (design 0036, phase 5)",
+    "line": "each waiting row's prices, as the pending ones (design 0026's delay)",
 }
 UNCHANGED = {
     # money and counts: a split changes the share count and the price, not the value
@@ -1078,6 +1079,8 @@ UNCHANGED = {
     # design 0036's scaling (bit 16): params, counts, flags, fractions, `from_entry` ratios and lots (a lot is the venue's)
     "scaling", "pyramiding", "legs", "part", "leg_modes", "entries", "added", "leg_done", "pend_x", "first", "leg_lot",
     "part_lot", "g_arg", "o_scale", "o_slot", "slot_step",
+    # design 0026's stresses (bits 5 and 6): the flag, the delay in bars, where its args and its next row are
+    "worst_fill", "delay", "d_pos", "d_at", "_late",
 }
 
 

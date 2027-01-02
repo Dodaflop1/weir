@@ -462,6 +462,19 @@ and the regressions' status that a Python backtest reads for W0921 and W0922.
 Every planted bug of `engine/src/cs_tests.rs` must be caught by it or by a hand
 case there. `v32_future` became `v33_future`.
 
+`v33_delay`, `v33_delay_panel` and `v33_worst_fill` are design 0026's stresses
+of the broker (phase 2): IR 33, bits 6 (the delay) and 5 (the worst fill) of
+the flag word. `tests/stressed_golden_program.py` holds their programs and data
+and wrote them once with the Python engine (the Rust engine agreed);
+`tests/test_stressed_broker.py` checks that the files still describe them.
+`v33_delay` has every order three bars late: stop-limit entries that expire or
+are cancelled, a trail with an activation level, a breakeven that moves the
+stop, brackets on the entry's bar, and orders waiting across six splits.
+`v33_delay_panel` is stop-and-reverse with sleeves, two bars late, one
+instrument delisting. `v33_worst_fill` has stop entries, brackets on the
+entry's bar and rests carried by capacity; `save()` refuses such a program, so
+its file was written without it. `v33_future` became `v34_future`.
+
 `snapshots/rolling_phase1.weir-state` was written by the Python engine of
 design 0019's phase 1 (main before LUC-103, when only Python ran these ops)
 after 230 rows of `v14_rolling`'s data; `rolling_phase1.ticks` holds the rows
