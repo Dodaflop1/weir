@@ -1,0 +1,10 @@
+error[P0403]: `request.earnings` reads data that isn't in the chart's bars
+ --> P0403.pine:4:7
+  |
+4 | eps = request.earnings(syminfo.tickerid)
+  |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this request
+  |
+  = note: 2 more statements depend on this one (lines 5-6) and are refused with it
+
+weir: import refused (1 error). 0 of 2 statements that reach an order translate; 0 display statements dropped.
+      `weir explain P0403` says more. `--partial` writes the part that translates.

@@ -1,0 +1,27 @@
+# Imported by `weir import-pine` 1 from reversal.pine
+# (Pine v5, sha256 3bbea987f74f1fafefd37a52a4989ff1ff2931244273ec4d3205474ad7f1b4b6).
+# Options: none.
+# Translated: 5 of 5 statements that reach an order; 1 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 502787034ec416012623bcad8cac5cb5feccea573810d1d5a98e7f667057202c
+from weir import Costs, Orders, Price, crossover, crossunder, strategy, ta, units, where
+from weir.pine import known
+
+SIZE = units(1)  # TradingView's default: 1 unit
+COSTS = Costs()  # TradingView's default: none
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make(len_=8):
+    # len_: Length
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def always_in(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        hl2 = (high + low) / 2.0
+        basis = ta.sma(hl2, len_)  # pine:4
+        longCondition = crossover(close, basis)  # pine:5
+        shortCondition = crossunder(close, basis)  # pine:6
+        return Orders(entry=where(known(shortCondition), -1.0, where(known(longCondition), 1.0, 0.0)),  # pine:7-10
+                      when_in_position="reverse")
+
+    return always_in

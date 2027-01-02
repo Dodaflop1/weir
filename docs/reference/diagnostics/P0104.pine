@@ -1,0 +1,6 @@
+// `weir.ta` has no pivots.
+//@version=6
+strategy("Example")
+top = ta.pivothigh(high, 5, 5)
+if close > fixnan(top)
+    strategy.entry("Long", strategy.long)

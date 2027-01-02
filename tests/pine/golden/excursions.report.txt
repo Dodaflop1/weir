@@ -1,0 +1,44 @@
+warning[P0101]: `array.new_float` works on an object Weir has no form for
+ --> excursions.pine:5:21
+  |
+5 | var float[] moves = array.new_float()
+  |                     ^^^^^^^^^^^^^^^^^ this value
+  |
+
+warning[P0101]: `array.push` works on an object Weir has no form for
+ --> excursions.pine:8:5
+  |
+8 |     array.push(moves, math.abs(close - start))
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this value
+  |
+
+warning[P0101]: `array.size` works on an object Weir has no form for
+ --> excursions.pine:9:8
+  |
+9 |     if array.size(moves) > 100
+  |        ^^^^^^^^^^^^^^^^^ this value
+  |
+
+warning[P0101]: `array.shift` works on an object Weir has no form for
+  --> excursions.pine:10:9
+   |
+10 |         array.shift(moves)
+   |         ^^^^^^^^^^^^^^^^^^ this value
+   |
+
+warning[P0101]: `array.percentile_linear_interpolation` works on an object Weir has no form for
+  --> excursions.pine:11:11
+   |
+11 | typical = array.percentile_linear_interpolation(moves, 70)
+   |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this value
+   |
+
+warning[P0903]: v6 asks for 100% margin by default: TradingView cuts or refuses what the account can't cover, Weir doesn't
+ --> excursions.pine:2:1
+  |
+2 | strategy("Arrays for a level", overlay=true)
+  | ^^^^^^^^ sets no margin
+  |
+  = help: add `margin_long = 0, margin_short = 0` to compare the two without it
+
+weir: imported in part: the file says what is missing. 5 of 9 statements that reach an order translate; 1 display statements dropped.

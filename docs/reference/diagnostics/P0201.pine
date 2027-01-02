@@ -1,0 +1,6 @@
+// Every bar of the day sees the day's last price.
+//@version=6
+strategy("Example")
+dayClose = request.security(syminfo.tickerid, "D", close, lookahead = barmerge.lookahead_on)
+if close > dayClose
+    strategy.entry("Long", strategy.long)

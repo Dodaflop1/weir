@@ -1,0 +1,19 @@
+//@version=6
+strategy("import", overlay=true)
+len = input.int(5, 'Length "quoted" # not a comment')
+where = ta.sma(close, len)
+known = close > where
+lambda = ta.ema(close, 9)
+t = lambda > where
+step_a = 0.0
+step_a := nz(step_a[1]) * 0.9 + (known ? 0.1 : 0)
+on = step_a > 0.5
+started = on and t
+make(open, close) => (open + close) / 2
+strategy_ = make(low, high) < close
+entry = started and strategy_
+if entry
+    where = 5
+    strategy.entry("in", strategy.long)
+if where > close
+    strategy.close("in")

@@ -34,3 +34,10 @@ if _WORKER:
 def pytest_unconfigure(config):
     if _TMP is not None:
         shutil.rmtree(_TMP, ignore_errors=True)
+
+
+def pytest_collection_finish():
+    """``sys.path`` without repeats, in the same order. Every test module adds its folders again, which finds nothing
+    new, and ``weir check`` hands the whole list to a file's own process: with enough modules in one process, that was
+    longer than a command line can be on Windows (32,767 characters)."""
+    sys.path[:] = dict.fromkeys(sys.path)

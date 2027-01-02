@@ -1,0 +1,7 @@
+// Half of the position is closed.
+//@version=6
+strategy("Example")
+if ta.crossover(close, ta.sma(close, 20))
+    strategy.entry("Long", strategy.long)
+if close > ta.highest(high, 50)[1]
+    strategy.close("Long", qty_percent = 50)

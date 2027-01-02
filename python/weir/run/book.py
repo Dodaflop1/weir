@@ -132,11 +132,12 @@ class PortfolioTrades:
 
 class Rows:
     """One step's rows, by file, and its account."""
-    __slots__ = ("steps", "outputs", "trades", "fills", "equity", "cash")
+    __slots__ = ("steps", "outputs", "trades", "fills", "equity", "cash", "orders")
 
-    def __init__(self, steps, outputs, trades, fills, equity, cash):
+    def __init__(self, steps, outputs, trades, fills, equity, cash, orders=()):
         self.steps, self.outputs, self.trades, self.fills = steps, outputs, trades, fills
         self.equity, self.cash = equity, cash
+        self.orders = orders  # what the step's rows are of, for whoever sends them
 
 
 class Book:
@@ -182,7 +183,8 @@ class Book:
                     self._trades[inst] = StrategyTrades(inst, self.program)
                 q = engine_py.split_ratio(bars[inst]["_split"]) if self.program.splits else 1.0
                 new, done = self._orders[inst].step(t, s, bars[inst], q)
-                orders += [{"instrument": inst, **o} for o in new]
+                waits = len(getattr(s, "_waiting", ()))  # the first ones: on the record, and not to be sent
+                orders += [{"instrument": inst, **o, "waiting": k < waits} for k, o in enumerate(new)]
                 fills += [{"instrument": inst, **f} for f in done]
                 trades += self._trades[inst].step(t, s.values, q)
         at = str(t)
@@ -191,7 +193,7 @@ class Book:
             rows += [[at, kind, o["instrument"], o["id"], o["reason"], o["type"], o["side"] or "", number(o["qty"]),
                       number(o["price"]), number(o.get("limit")), "", "", more(o["more"])] for o in items]
         return Rows(rows, [[at, inst, *(number(v[c]) for c in self.columns)] for inst, v in outputs.items()],
-                    trades, self.broker.executions(t, fills), equity, cash)
+                    trades, self.broker.executions(t, fills), equity, cash, orders)
 
 
 class Rebuild:

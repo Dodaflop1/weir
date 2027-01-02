@@ -1,0 +1,10 @@
+// A `while` loop.
+//@version=6
+strategy("Example")
+level = close
+i = 1
+while i < 10
+    level := math.min(level, low[i])
+    i += 1
+if close > level + 5
+    strategy.entry("Long", strategy.long)

@@ -1,2 +1,4 @@
 * text=auto eol=lf
 *.dll binary
+# one of these scripts has Windows line endings and a byte-order mark on purpose
+tests/pine/*.pine -text

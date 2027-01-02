@@ -1,0 +1,9 @@
+error[P0003]: a script that calls `indicator(...)`, not `strategy(...)`
+ --> P0003.pine:3:1
+  |
+3 | indicator("Moving average")
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ not a strategy
+  |
+
+weir: import refused (1 error).
+      `weir explain P0003` says more.

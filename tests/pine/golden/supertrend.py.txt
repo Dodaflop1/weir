@@ -1,0 +1,65 @@
+# Imported by `weir import-pine` 1 from supertrend.pine
+# (Pine v5, sha256 51fea4b9602c79cd7bc321e600b661b1ae37a4893ddbbafc93a92c05e77d9f2a).
+# Options: none.
+# Translated: 14 of 14 statements that reach an order; 2 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 baf77fdd4363ab5eed6746415e0dd004c794fa592175970fdd1d83ce0ba919a3
+from weir import (Bool, Costs, Orders, Price, Ratio, fillna, isnan, lag, maximum, minimum, scan, strategy, ta,
+                  units, where)
+from weir.pine import known
+
+NAN = float("nan")
+SIZE = units(1)  # TradingView's default: 1 unit
+COSTS = Costs()  # TradingView's default: none
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make(mult=2.0):
+    # mult: Multiplier
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def band_flip(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        hl2 = (high + low) / 2.0
+        width = mult * ta.atr(high, low, close, 7)  # pine:4
+        up_1 = hl2 - width  # pine:5
+        up_1_ok, up_1_0 = ~isnan(up_1), fillna(up_1, 0.0)  # pine:6
+        value = lag(close, 1)  # pine:7
+        value_ok, value_0 = ~isnan(value), fillna(value, 0.0)
+
+        def step_up1(_up1, up_prev, on):  # pine:6-7
+            up_1_in = where(up_1_ok & on, up_1_0, NAN)  # pine:6
+            value_in = where(value_ok & on, value_0, NAN)  # pine:7
+            up1 = fillna(up_prev, up_1_in)  # pine:6
+            up = where(known(value_in > up1), maximum(up_1_in, up1), up_1_in)  # pine:7
+            return up1, up, on
+
+        up1, _, _ = scan((NAN, NAN, True), step_up1, unit=(Price, Price, Bool))
+        dn_1 = hl2 + width  # pine:8
+        dn_1_ok, dn_1_0 = ~isnan(dn_1), fillna(dn_1, 0.0)  # pine:9
+        value_2 = lag(close, 1)  # pine:10
+        value_2_ok, value_2_0 = ~isnan(value_2), fillna(value_2, 0.0)
+
+        def step_dn1(_dn1, dn_prev, on):  # pine:9-10
+            dn_1_in = where(dn_1_ok & on, dn_1_0, NAN)  # pine:9
+            value_2_in = where(value_2_ok & on, value_2_0, NAN)  # pine:10
+            dn1 = fillna(dn_prev, dn_1_in)  # pine:9
+            dn = where(known(value_2_in < dn1), minimum(dn_1_in, dn1), dn_1_in)  # pine:10
+            return dn1, dn, on
+
+        dn1, _, _ = scan((NAN, NAN, True), step_dn1, unit=(Price, Price, Bool))
+        trend_1 = 1.0  # pine:11
+        when = known(close < up1)  # pine:13
+        when_2 = known(close > dn1)
+
+        def step_trend(trend_prev):  # pine:12-13
+            trend = fillna(trend_prev, trend_1)  # pine:12
+            trend = where((trend == -1.0) & when_2, 1.0, where((trend == 1.0) & when, -1.0, trend))  # pine:13
+            return trend
+
+        trend = scan(NAN, step_trend, unit=Ratio)
+        buy = (trend == 1.0) & (lag(trend, 1) == -1.0)  # pine:14
+        sell = (trend == -1.0) & (lag(trend, 1) == 1.0)  # pine:15
+        return Orders(entry=where(known(sell), -1.0, where(known(buy), 1.0, 0.0)),  # pine:16-19
+                      when_in_position="reverse")
+
+    return band_flip

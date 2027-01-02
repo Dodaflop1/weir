@@ -1,0 +1,26 @@
+//@version=5
+strategy("Regimes", overlay=true)
+trend = 0.0
+strength = 0.0
+if close > close[5]
+    trend := 1
+    if close > close[10]
+        strength := (close - close[10]) / close * 100
+        trend := strength > 2 ? 2 : trend
+    else
+        strength := 0.5
+else
+    if open > close
+        trend := -1
+    strength := -trend
+size = if trend > 1
+    10
+else if trend > 0
+    5
+var lastBuy = 0
+if size > 4 and strength > 0
+    lastBuy := bar_index > 0 ? 1 : 1
+if size > 4 and not (strength > 3)
+    strategy.entry("In", strategy.long)
+if trend < 0 and nz(ta.valuewhen(close > open, strength, 0)) < 1
+    strategy.close("In")

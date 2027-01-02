@@ -1,0 +1,41 @@
+# Imported by `weir import-pine` 1 from changed_condition.pine
+# (Pine v6, sha256 77a13c86a6393384868df1a92f3b1d404436dab7c772fb1f5d31afffffc144ca).
+# Options: none.
+# Translated: 11 of 11 statements that reach an order; 0 display statements dropped.
+# Validated against TradingView: no (run with --bars and --trades).
+# Licence: the script carries no licence line; its author holds the rights to it.
+# Body: sha256 2ac7b72e2471bcd974fb3378c4719055194a63145c7460eaa2e48fdf5d853c94
+from weir import Bool, Costs, Orders, Price, Ratio, lag, scan, strategy, units, where
+from weir.pine import known
+
+NAN = float("nan")
+SIZE = units(1)  # TradingView's default: 1 unit
+COSTS = Costs()  # TradingView's default: none
+CAPITAL = 1000000.0  # TradingView's default
+
+
+def make():
+    @strategy(size=SIZE, costs=COSTS, capital=CAPITAL)
+    def conditions_that_change(open: Price, high: Price, low: Price, close: Price) -> Orders:
+        when = known(close > lag(close, 2))  # pine:5
+        when_2 = known(close > open)  # pine:8
+
+        def step_armed(armed_prev, step_prev, _rising, started):  # pine:3-4, 6-9, 11-13, 15
+            armed = armed_prev  # pine:3
+            step = where(started, step_prev, 0.0)  # pine:4
+            armed = where(when, ~armed, armed)  # pine:5-6
+            cond = armed  # pine:7
+            armed = where(cond, when_2, armed)  # pine:7-8
+            step = where(cond, step + 1.0, step)  # pine:7, 9
+            step = where(cond & (step > 3.0), where(armed, 0.0, 1.0), step)  # pine:7, 10-11
+            step = where(cond, where(known(step_prev == 2.0), step + 1.0, step), step)  # pine:7, 12
+            rising = armed  # pine:13
+            armed = where(rising, step != 2.0, armed)  # pine:14-15
+            return armed, step, rising, True
+
+        armed, step, rising, _ = scan((False, NAN, False, False), step_armed, unit=(Bool, Ratio, Bool, Bool))
+        return Orders(entry=where(rising & armed, 1.0, 0.0),  # pine:14, 16-17
+                      when_in_position="ignore",
+                      exit=(step == 3.0) | known(close < lag(low, 3)))  # pine:18
+
+    return conditions_that_change

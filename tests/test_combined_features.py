@@ -3,7 +3,11 @@ of the merges after 0.9.0)."""
 
 import contextlib
 import functools
+import glob
+import hashlib
 import importlib.util
+import itertools
+import json
 import os
 import random
 import shutil
@@ -27,13 +31,17 @@ import test_stressed_broker as sb  # noqa: E402
 import test_trade_state as ts  # noqa: E402
 import weir  # noqa: E402
 from test_broker_dividends import ENGINES, quiet, same, swept, with_dividends  # noqa: E402
+from venue_cases import BAR, by_order, events_of, fills_of, panel_bars, steps_of  # noqa: E402
+from venue_cases import venue_portfolio, venue_strategy  # noqa: E402
 from weir import (Orders, Price, Time, TrainingSet, Weights, lag, portfolio, rolling_mean, signal,  # noqa: E402
                   strategy, training_set, units, where)
-from weir import Category, Ratio, from_entry, leg  # noqa: E402
-from weir import fragility  # noqa: E402
+from weir import Capacity, Category, Ratio, Trade, Volume, ema, from_entry, leg, notional, part  # noqa: E402
+from weir import fragility, lint  # noqa: E402
+from weir.account_rules import AccountRules  # noqa: E402
 from weir.labels import fwd_return  # noqa: E402
 from weir.orders import Strategy  # noqa: E402
-from weir.reconcile import SimBroker, reconcile  # noqa: E402
+from weir.reconcile import SimBroker, read_fills, reconcile  # noqa: E402
+from weir.run import CsvBars, Halted, Limits, Refused, Runner, SimExchange, replay  # noqa: E402
 
 HAS_PYARROW = importlib.util.find_spec("pyarrow") is not None
 
@@ -199,6 +207,7 @@ class DividendsOnTheOrderLayer(unittest.TestCase):
                 closed = sum(b[c].fillna(0.0) for c in b if c == "trade_pnl" or c.startswith("exit") and c.endswith("_pnl"))
                 got = s.capital + closed.cumsum()[held] + f["open_pnl"].to_numpy()[held.to_numpy()]
                 np.testing.assert_allclose(got, b["equity"][held], atol=1e-6)
+
 
     def test_an_exit_cut_by_the_volume_cap_takes_its_share(self):
         """As a ``part()`` or a leg: what is left of the trade keeps the dividends of the shares still held."""
@@ -740,6 +749,313 @@ class TrackedDatasets(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "bars.parquet is a tracked dataset"):
                         self.held().backtest(weir.read_parquet(path))
                     os.rename(at + ".away", at)
+
+
+class RunsAtABroker(unittest.TestCase):
+    """0034's broker runs and limits with the sizes, parts and adds of 0036, the delay of 0026 and the dividends of
+    0020: sent as the model decides them, or refused by name."""
+
+    @staticmethod
+    def rules(**more):
+        def p(open: Price, high: Price, low: Price, close: Price) -> Orders:
+            fast, slow = ema(close, 3), ema(close, 9)
+            up, down = (fast > slow) & (lag(fast, 1) <= lag(slow, 1)), (fast < slow) & (lag(fast, 1) >= lag(slow, 1))
+            given = {k: v(close, slow) if callable(v) else v for k, v in more.items()}
+            return Orders(**{"entry": where(up, 1.0, where(down, -1.0, 0.0)), "stop": from_entry(-0.01), **given})
+        return p
+
+    @classmethod
+    def make(cls, rules=None, **kw):
+        return Strategy(cls.rules(**(rules or {})), "p", capital=100_000.0, **kw)
+
+    @staticmethod
+    def bars():
+        return panel_bars(300, "A", 7)
+
+    def run_it(self, s, df, **kw):
+        """A run on paper, or at the simulated exchange with ``sim=True``: its directory."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        at = os.path.join(d, "run")
+        if kw.pop("sim", False):
+            sim = SimExchange(df, bar=BAR)
+            run = Runner(s, bars=sim, broker=sim, run_dir=at, bar=BAR, **kw)
+        else:
+            df.to_csv(os.path.join(d, "bars.csv"))
+            run = Runner(s, bars=CsvBars(os.path.join(d, "bars.csv")), run_dir=at, bar=BAR, **kw)
+        quiet(run.until_end)
+        return at
+
+    def test_a_reversal_shares_one_cap_in_whole_lots(self):
+        """What closes takes of the bar's volume first, in any quantity; what is left of it opens whole lots."""
+        def turns(open: Price, high: Price, low: Price, close: Price, volume: Volume, go: Ratio) -> Orders:
+            return Orders(entry=go, when_in_position="reverse", stop=from_entry(-0.5))
+        for lot, size_at, (cap, after) in itertools.product((None, 5), ("fill", "decision"), (
+                (25, (-10.0, -10.0)), (17, (-7.0, -5.0)), (12, (-2.0, 0.0)), (9, (1.0, 1.0)), (4, (6.0, 6.0)))):
+            df = self.bars().iloc[:10].assign(open=100.0, high=101.0, low=99.0, close=100.0, volume=1000.0, go=0.0)
+            df.iloc[1, df.columns.get_loc("go")], df.iloc[4, df.columns.get_loc("go")] = 1.0, -1.0
+            df.iloc[4, df.columns.get_loc("volume")] = cap * 10.0
+            s = Strategy(turns, "turns", size=units(10), size_at=size_at, lot=lot, capital=100_000.0,
+                         capacity=Capacity(0.1))
+            with self.subTest(lot=lot, size_at=size_at, cap=cap):
+                at = self.run_it(s, df, sim=True)
+                model, venue = by_order(steps_of(at, "fill")), by_order(fills_of(at))
+                self.assertEqual(model, venue)
+                self.assertEqual(events_of(at, "apart", "partial", "doubt"), [])
+                held = s.backtest(df.drop(columns="instrument")).bars.position
+                self.assertAlmostEqual(held.iloc[5], after[lot is not None], 9)
+
+    def test_the_exchange_fills_what_the_model_fills(self):
+        def traded(open: Price, high: Price, low: Price, close: Price, trade: Trade) -> Orders:
+            fast, slow = ema(close, 3), ema(close, 9)
+            return Orders(entry=where((fast > slow) & (lag(fast, 1) <= lag(slow, 1)), 1.0, 0.0),
+                          exit=(trade.bars > 6) | (trade.open_r > 1.0), stop=from_entry(-0.01))
+        plain = self.make(size=units(10))
+        programs = {"the rules' size": self.make({"size": units(20)}),
+                    "decided at the close": self.make(size=units(10), size_at="decision"),
+                    "whole lots": self.make(size=units(10), lot=5),
+                    "all that max_contracts= allows": self.make({"size": units(20)}, lot=5, bar=BAR,
+                                                                account_rules=AccountRules("24/7", max_contracts=20)),
+                    "one leg": self.make({"target": [leg(from_entry(0.005))]}, size=units(10)),
+                    "trade state": Strategy(traded, "traded", size=units(10), capital=100_000.0),
+                    "a bar late": plain._stressed(delay=1), "three bars late": plain._stressed(delay=3)}
+        df = self.bars()
+        for name, s in programs.items():
+            with self.subTest(name):
+                d = self.run_it(s, df, sim=True)
+                want, got = by_order(steps_of(d, "fill")), by_order(fills_of(d))
+                self.assertGreater(len(want), 4)
+                self.assertEqual(got, want)
+                self.assertEqual(events_of(d, "apart"), [])
+                rec = quiet(reconcile, s, df.drop(columns="instrument"), read_fills(os.path.join(d, "fills.csv")),
+                            instrument="A")
+                self.assertEqual((len(rec.unexpected), len(rec.divergence)), (0, 0))
+                quiet(replay, d, s)
+
+    def test_what_a_broker_cannot_be_sent_is_refused(self):
+        def ruled(most):
+            return dict(bar=BAR, account_rules=AccountRules("24/7", max_contracts=most))
+
+        parts, series = "in parts .*`pyramiding=`, `part", "a size that changes from bar to bar"
+        for why, rules, kw in (
+                (parts, {"pyramiding": 3}, dict(size=units(10))),
+                (parts, {"exit": part(0.5)}, dict(size=units(10))),
+                (parts, {"target": [leg(from_entry(0.005), 0.5), leg(from_entry(0.01))]}, dict(size=units(10))),
+                (series, {"size": lambda close, slow: units(where(close > slow, 10.0, 20.0))}, {}),
+                (series, {"size": lambda close, slow: notional(where(close > slow, 3000.0, 5000.0))}, {}),
+                ("sizes with `notional.*depends on the next open", {"size": notional(5000)}, {}),
+                ("sizes with `notional.*, and a run at a real broker sends one fixed quantity",
+                 {"size": notional(5000)}, dict(size_at="decision")),
+                (r"to whole lots \(`lot=3.*already whole lots", {}, dict(size=units(10), lot=3)),
+                ("across splits", {}, dict(size=units(10), dividends="cash")),
+                ("sizes with 20 and its account rules hold 5 at most", {"size": units(20)}, ruled(5)),
+                ("sizes with 10 and its account rules hold 7 at most", {}, dict(size=units(10), lot=5, **ruled(7))),
+                ("sizes with 10 and its account rules hold 5 at most", {},
+                 dict(size=units(10), size_at="decision", **ruled(5)))):
+            with self.subTest(why, **{k: str(v) for k, v in kw.items()}):
+                s = self.make(rules, **kw)
+                df = self.bars().assign(_split=1.0, _cash=0.0) if kw.get("dividends") else self.bars()
+                with self.assertRaisesRegex(Refused, why):
+                    self.run_it(s, df, sim=True)
+                self.run_it(s, df)  # on paper it runs
+
+    def test_max_order_reads_the_size_that_is_used(self):
+        """In a run, and in ``check`` over a backtest: the rules' own size, whole lots, and a quantity decided at the
+        close."""
+        df = self.bars()
+        frame = df.drop(columns="instrument")
+        changes = {"size": lambda close, slow: units(where(close > slow, 10.0, 20.0))}
+        for rules, kw, passes, halts in (
+                ({"size": units(20)}, {}, 20, 19), ({}, dict(size=units(10), lot=3), 9, 8.5),
+                (changes, dict(size_at="decision"), 20, 9), ({"size": notional(5000)}, dict(size_at="decision"), 20, 1)):
+            s = self.make(rules, **kw)
+            res = quiet(s.backtest, frame)
+            for most, held in ((passes, False), (halts, True)):
+                with self.subTest(rules=str(rules), most=most):
+                    limits = Limits(max_order=most)
+                    self.assertEqual(bool(limits.check(res, frame)), held)
+                    if held:
+                        with self.assertRaisesRegex(Halted, "halted by max_order"):
+                            self.run_it(s, df, limits=limits)
+                    else:
+                        self.run_it(s, df, limits=limits)
+        s = self.make(changes)
+        res = quiet(s.backtest, frame)
+        for run, names in (
+                (lambda: self.run_it(s, df, limits=Limits(max_order=50)), "so `max_order` can't.*leave it out"),
+                (lambda: Limits(max_order_notional=1e9).check(res, frame), "so `max_order_notional` can't.*leave it out"),
+                (lambda: Limits(max_order=50, max_order_notional=1e9).check(res, frame),
+                 "so `max_order` and `max_order_notional` can't.*leave them out")):
+            with self.subTest(names), self.assertRaisesRegex(Refused, f"changes from bar to bar.*{names}.*on paper"):
+                run()
+        self.run_it(s, df, limits=Limits(max_loss=0.9))
+
+    def test_max_order_checks_each_add(self):
+        """The first entry is small enough, an add isn't."""
+        s = self.make({"entry": lambda close, slow: where(close > slow, 1.0, 0.0), "exit": lambda close, slow: close < slow,
+                       "pyramiding": 3, "size": lambda close, slow: units(where(lag(close, 1) > lag(slow, 1), 30.0, 5.0))},
+                      size_at="decision")
+        df = self.bars()
+        frame = df.drop(columns="instrument")
+        found, = Limits(max_order=20).check(quiet(s.backtest, frame), frame)
+        self.assertIn("the add order of p", found.detail)
+        self.assertEqual(found.value, 30.0)
+        with self.assertRaisesRegex(Halted, "max_order: the add order of A"):
+            self.run_it(s, df, limits=Limits(max_order=20))
+
+
+class RunsBegunBefore(unittest.TestCase):
+    """A paper run that an earlier Weir began, under the same version number: its snapshot keeps the book without what
+    0020 and 0036 added to it."""
+
+    def test_it_goes_on_from_its_journal(self):
+        df = panel_bars(300, "AB", 7)
+        programs = {"portfolio": venue_portfolio(3), "entries that rest": venue_strategy(1, sleeves=2)}
+
+        def read(path):
+            with open(path, "rb") as f:
+                return f.read()
+
+        def older(path):
+            """The snapshot as it was written before: in version 1, a portfolio's trades without ``dividends``, and
+            an entry without its id's reason."""
+            with open(path, encoding="utf-8") as f:
+                body = json.loads(f.read().partition("\n")[2])
+            body["state"] = 1
+
+            def strip(x):
+                if isinstance(x, list):
+                    return [strip(v) for v in x]
+                if not isinstance(x, dict):
+                    return x
+                x = {k: strip(v) for k, v in x.items()}
+                if "object" in x:
+                    x["fields"]["dict"] = [
+                        [k, {"tuple": v["tuple"][:2]} if k == "entry" and v is not None else v]
+                        for k, v in x["fields"]["dict"] if k != "dividends"]
+                return x
+            text = json.dumps(strip(body), separators=(",", ":"))
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(f"{hashlib.sha256(text.encode()).hexdigest()}\n{text}\n")
+
+        for name, s in programs.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                data = os.path.join(d, "bars.csv")
+                df.to_csv(data)
+                files = []
+                for cut in (False, True):
+                    at = os.path.join(d, str(cut))
+                    run = Runner(s, bars=CsvBars(data), run_dir=at, bar=BAR)
+                    if cut:
+                        for _ in range(170):
+                            quiet(run.step)
+                        run.close()
+                        for file in ("state.json", "state-day.json"):
+                            older(os.path.join(at, file))
+                        run = Runner(s, bars=CsvBars(data), run_dir=at, bar=BAR)
+                    quiet(run.until_end)
+                    quiet(replay, at, s)
+                    files.append({os.path.relpath(f, at): read(f) for part in (
+                        "steps/*", "outputs/*", "trades.csv", "fills.csv") for f in glob.glob(os.path.join(at, part))})
+                self.assertGreater(len(files[0]["trades.csv"].splitlines()), 10)
+                self.assertEqual(*files)
+                self.assertIn("because state.json is in the format of another version", events_of(at, "restart")[0]["detail"])
+
+
+class ImportedFromPine(unittest.TestCase):
+    """The importer (0033) with the broker of 0036, chunks (0032), the stresses (0026), and the linter (0029)."""
+
+    ENTRY = 'if ta.crossover(close, ta.sma(close, 20))\n    strategy.entry("L", strategy.long)\n'
+    CORPUS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pine")
+
+    def translate(self, body, settings="", **options):
+        from weir import pine
+        return pine.translate(f'//@version=6\nstrategy("T"{settings})\n{self.ENTRY}{body}\n', **options)
+
+    def corpus(self):
+        """Each script of the importer's own corpus that translates."""
+        from weir import pine
+        for name in sorted(f for f in os.listdir(self.CORPUS) if f.endswith(".pine")):
+            with open(os.path.join(self.CORPUS, name), encoding="utf-8") as f:
+                source = f.read()
+            for options in ({}, dict(bar="1h", tz="UTC"),
+                            dict(tick=0.01, point_value=1.0, bar="1h", tz="UTC", calendar="24/7")):
+                t = pine.translate(source, **options)
+                if t.ok:
+                    yield name, t
+                    break
+
+    @staticmethod
+    def hours(n=1500):
+        rng = np.random.default_rng(1)
+        c = 100.0 * np.exp(np.cumsum(rng.normal(size=n)) * 0.01)
+        o = np.r_[c[0], c[:-1]]
+        return pd.DataFrame({"open": o, "high": np.maximum(o, c) * 1.003, "low": np.minimum(o, c) * 0.997, "close": c,
+                             "volume": rng.integers(1, 1000, n) * 1.0},
+                            index=pd.date_range("2024-01-01", periods=n, freq="1h", tz="UTC"))
+
+    def test_what_the_broker_now_can_is_still_refused_never_dropped(self):
+        close, exits = 'if close < open\n    strategy.close("L"%s)', "if strategy.position_size > 0\n"
+        level = '    strategy.exit("%s", "L", limit = strategy.position_avg_price * %s%s)\n'
+        for body, settings, code in (
+                (close % "", ", pyramiding = 1", "P0302"),
+                (close % "", ', close_entries_rule = "ANY"', "P0302"),
+                (close % ", qty_percent = 50", "", "P0303"),
+                (close % ", qty = 1", "", "P0303"),
+                (exits + level % ("A", 1.02, ", qty_percent = 50"), "", "P0303"),
+                (exits + level % ("A", 1.02, ", qty_percent = 50") + level % ("B", 1.04, ""), "", "P0303"),
+                (exits + level % ("A", 1.02, "") + level % ("B", 1.04, ""), "", "P0307")):
+            with self.subTest(body=body, settings=settings):
+                t = self.translate(body, settings)
+                self.assertFalse(t.ok)
+                self.assertIn(code, [d.code for d in t.diagnostics])
+                # what is left out of a partial translation is named in the file; a setting leaves nothing
+                t = self.translate(body, settings, partial=True)
+                self.assertEqual(t.ok, not settings)
+                if t.ok:
+                    self.assertIn("# LEFT OUT: the order at line", t.source)
+        for body, settings in ((close % ", qty_percent = 100", ""), (close % "", ", pyramiding = 0")):
+            self.assertTrue(self.translate(body, settings).ok)
+
+    def test_the_explanations_name_what_weir_has(self):
+        for code, option in (("P0301", "trade: Trade"), ("P0302", "Orders(pyramiding=)"), ("P0303", "exit=part("),
+                             ("P0307", "target=[leg(")):
+            self.assertIn(option, weir.explain_error(code))
+            self.assertNotIn("can't read", weir.explain_error(code))
+        for body, code in (("n = strategy.position_size * 2\nif n > 3\n    strategy.close(\"L\")", "P0301"),
+                           ("if strategy.openprofit > 5\n    strategy.close(\"L\")", "P0301")):
+            said = str(self.translate(body))
+            self.assertIn(code, said)
+            self.assertNotIn("Weir's rules", said)
+        self.assertNotIn("P0302", lint.EXPLANATIONS)
+
+    def test_the_translations_in_chunks_and_under_a_stress(self):
+        df, traded, n = self.hours(), 0, 0
+        for name, t in self.corpus():
+            with self.subTest(name):
+                s, n = t.make(), n + 1
+                data = df.assign(t=df.index) if "t" in dict(s.inputs) else df
+                for engine in ENGINES:
+                    tc.compare(self, s, data, random.Random(name), engine, freqs=("B",))
+                    traded += len(quiet(s.backtest, data, engine=engine).trades)
+                late = s._stressed(delay=3)
+                a, b = (quiet(late.backtest, data, engine=e) for e in ("rust", "python"))
+                pd.testing.assert_frame_equal(a.trades, b.trades, check_exact=True)
+                pd.testing.assert_frame_equal(a.bars, b.bars, check_exact=True)
+        self.assertGreaterEqual(n, 23)
+        self.assertGreater(traded, 200)
+
+    def test_the_translations_are_clean_and_break_no_order_check(self):
+        df, n = self.hours(), 0
+        for name, t in self.corpus():
+            with self.subTest(name):
+                n += 1
+                self.assertEqual([str(f) for f in lint.lint_source(t.source, name + ".py")], [])
+                s = t.make()
+                data = df.assign(t=df.index) if "t" in dict(s.inputs) else df
+                _, said = tc.told(s.backtest, data)
+                self.assertEqual([w for w in said if w[:5] in ("W0949", "W0957", "W0952", "W0956")], [])
+        self.assertGreaterEqual(n, 23)
 
 
 if __name__ == "__main__":

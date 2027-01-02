@@ -1,0 +1,7 @@
+// A list that grows with every bar.
+//@version=6
+strategy("Example")
+var highs = array.new_float()
+array.push(highs, high)
+if close > array.max(highs)
+    strategy.entry("Long", strategy.long)

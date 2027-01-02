@@ -1,0 +1,12 @@
+//@version=6
+strategy("Daily filter", overlay = true)
+trendLen = input.int(5, "Days in the average")
+dayMean = request.security(syminfo.tickerid, "D", ta.sma(close, trendLen))
+dayHigh = request.security(syminfo.tickerid, "D", high[1], lookahead = barmerge.lookahead_on)
+dayRange = request.security(syminfo.tickerid, "D", ta.atr(3), barmerge.gaps_on)
+wide = fixnan(dayRange) / close > 0.01
+if ta.crossover(close, dayMean) and wide
+    strategy.entry("L", strategy.long)
+below = ta.crossunder(close, dayHigh)
+if close < dayMean or below
+    strategy.close("L")

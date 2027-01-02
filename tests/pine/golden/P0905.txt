@@ -1,0 +1,8 @@
+warning[P0905]: a buy and a sell can come on the same bar
+ --> P0905.pine:7:5
+  |
+7 |     strategy.entry("Short", strategy.short)
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ wins over the entry at line 5
+  |
+
+weir: imported. 2 of 2 statements that reach an order translate; 0 display statements dropped.

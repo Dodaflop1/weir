@@ -203,16 +203,16 @@ class StrategyOrders:
                 exit_ = (anchor, reason)
             else:  # a stop, a target, the account level
                 anchor, reason = self.trade or now, LEVEL if reason == "account" else leg_reason(reason, it)
-            out.append(self._order_row(it, self._id(anchor, reason, self.i)))
+            out.append(self._order_row(it, self._id(anchor, reason, self.i), anchor))
         for it in step.on_close:
             out.append(self._order_row(it, self._id(now, it["reason"], self.i)))
         self.entry, self.exit = entry, exit_
         return out
 
-    @staticmethod
-    def _order_row(it, oid):
+    def _order_row(self, it, oid, anchor=None):
         s = it.get("side")  # a market-on-close has none
-        return {"id": oid, "reason": it["reason"], "type": it["type"], "side": None if s is None else side(s),
+        link = {} if anchor is None else {"link": order_id(self.fp, anchor[0], self.instrument, "entry")[:-2]}
+        return {**link, "id": oid, "reason": it["reason"], "type": it["type"], "side": None if s is None else side(s),
                 "qty": it.get("qty"), "price": it.get("price"), "limit": it.get("limit"),
                 "more": {k: v for k, v in it.items() if k not in INTENT_FIELDS}}
 
