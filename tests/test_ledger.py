@@ -12,6 +12,7 @@ import math
 import multiprocessing
 import os
 import pickle
+import re
 import shutil
 import socket
 import struct
@@ -95,6 +96,15 @@ def book():
     def pf(open: Price, close: Price) -> Weights:
         return Weights(cs_rank(close / lag(close, 5)) / 4.0, rebalance=True)
     return pf
+
+
+def named(n, unit) -> str:
+    """``n`` of ``unit`` as this pandas spells it: before 2.2, the ends of months, quarters and years are M, Q and Y."""
+    try:
+        pd.tseries.frequencies.to_offset(unit)
+    except ValueError:
+        unit = re.sub("^([MQY])E", r"\1", unit)
+    return f"{n}{unit}"
 
 
 @contextlib.contextmanager
@@ -1292,7 +1302,7 @@ class TypesOfTime(Held):
             for unit in self.units():
                 for n in (2, 3):
                     for start in (366, 367, 370, 396, 424, 500):  # a Tuesday, a month's end, a weekend, ...
-                        by, freq = self.by_units(unit, n), f"{n}{unit}"
+                        by, freq = self.by_units(unit, n), named(n, unit)
                         origin = index[start] if tz is None else index[start].tz_convert("UTC").tz_localize(None)
                         whole = resampled(s.iloc[start:], freq, "last")
                         for at in (start, start + 1, start + 9, start + 45, start + 400, start - 1, start - 20, 0):
@@ -1319,10 +1329,10 @@ class TypesOfTime(Held):
             s = pd.Series(np.arange(float(len(index))), index=index)
             origin = s.index[0].tz_localize(None).normalize().tz_localize(tz).tz_convert("UTC").tz_localize(None)
             for unit in self.units():
-                whole = resampled(s, f"2{unit}", "last")
+                whole = resampled(s, named(2, unit), "last")
                 for at in (1, 11, 700, 2292, 2300, 3001):
                     with self.subTest(tz=tz, unit=unit, at=at):
-                        got = resampled(s.iloc[at:], f"2{unit}", "last", origin)
+                        got = resampled(s.iloc[at:], named(2, unit), "last", origin)
                         self.assertEqual(got.tolist(), whole.tolist()[-len(got):])
                         self.assertEqual(list(got.index), list(whole.index[-len(got):]))
                         self.assertLess(whole.tolist()[-len(got) - 1] if len(got) < len(whole) else -1, at)
@@ -1339,7 +1349,7 @@ class TypesOfTime(Held):
             by = self.by_units(unit, 2)(s.index, index[0])
             for at in (0, 31, 500, 1500, len(s) - 30):
                 with self.subTest(unit, at=at):
-                    got = resampled(s.iloc[at:], f"2{unit}", "last", origin)
+                    got = resampled(s.iloc[at:], named(2, unit), "last", origin)
                     want = s.iloc[at:].groupby(by[at:]).last().reindex(range(by[at], by[-1] + 1))
                     np.testing.assert_array_equal(got.to_numpy(), want.to_numpy())
 
@@ -1352,7 +1362,7 @@ class TypesOfTime(Held):
             for unit, n, start in (("W", 2, "2020-02-17"), ("B", 3, "2020-02-13"), ("B", 2, "2020-02-13"),
                                    ("ME", 2, "2020-02-12"), ("MS", 3, "2020-02-12"), ("QE", 2, "2020-04-01")):
                 with self.subTest(tz=tz, unit=unit, n=n):
-                    self.check_parts(df, at("2021-02-10"), (at(start), at("2024-01-20")), f"{n}{unit}",
+                    self.check_parts(df, at("2021-02-10"), (at(start), at("2024-01-20")), named(n, unit),
                                      self.by_units(unit, n))
             with self.subTest("a day", tz=tz):
                 self.check_parts(df, at("2023-02-10"), (at("2020-02-12"), at("2022-01-20")), "2D",
@@ -1369,14 +1379,14 @@ class TypesOfTime(Held):
                   & (df.index.get_level_values(0) < pd.Timestamp("2020-06-01")))]
         for unit, n, start in (("W", 2, "2020-03-17"), ("B", 3, "2020-03-12"), ("ME", 2, "2020-04-02")):
             with self.subTest(unit):
-                self.check_parts(df, pd.Timestamp("2021-02-10"), (start, "2021-10-20"), f"{n}{unit}",
+                self.check_parts(df, pd.Timestamp("2021-02-10"), (start, "2021-10-20"), named(n, unit),
                                  self.by_units(unit, n), make=lambda fast=5: make(fast, sleeves=3))
 
     def test_older_rows_at_the_front(self):
         """Older rows added to a tracked file: W0925, and the periods stay where they were, with new ones before them."""
         df = bars(500)
         for freq, at, by in (("2W", 103, self.by_units("W", 2)), ("3B", 103, self.by_units("B", 3)),
-                             ("2ME", 100, self.by_units("ME", 2)),
+                             (named(2, "ME"), 100, self.by_units("ME", 2)),
                              ("3D", 100, lambda index, first: self.periods_of(index, first, 3))):
             with self.subTest(freq):
                 ds = self.track(df.iloc[at:], freq=freq)
