@@ -1,4 +1,4 @@
-"""Design 0036's validation (§9, phases 1 and 2): the bull flag with the video's buy-stop
+"""Design 0036's validation (§9, phases 1 to 3): the bull flag with the video's buy-stop
 (case-studies/order-layer-v2/buy_stop.py), on synthetic candles.
 
 No download is needed. The bull-flag study is read, never changed. The tests check that the flag read one
@@ -6,7 +6,8 @@ candle earlier is exactly the study's pattern without its breakout candle (every
 fills on the breakout candle at the price the study computes for the video's order, that the comparison pairs
 the two runs' trades and reproduces the study's gap trade by trade, that an untriggered buy-stop expires after
 one candle, that fill-bar brackets stop a breakout candle that reverses through the flag's low on that
-candle, and that the two engines agree.
+candle, that sizing by risk in whole shares takes the same trades with the shares the design gives, and that
+the two engines agree.
 """
 
 import os
@@ -145,6 +146,22 @@ class BuyStop(unittest.TestCase):
         self.assertEqual(t["exit_price_fb"], flag_low)
         self.assertNotEqual(t["exit_time"], t["entry_time"])  # without them it outlived its breakout candle
         self.assertEqual(fb["same"], len(off) - 1)
+
+    def test_sized_by_risk_in_whole_shares(self):
+        """Phase 3: $100 at risk, fixed at the decision from the buy-stop's level and the flag's low, toward zero to
+        whole shares; the same trades at the same prices as the fixed sleeve."""
+        sleeve = st.trade_table(BS.backtest(self.long, "pattern", "none"), self.long)
+        res = BS.backtest(self.long, "pattern", "none", by_risk=True)
+        mine = st.trade_table(res, self.long)
+        rs = BS.risk_sizing(sleeve, res, mine)
+        self.assertEqual((len(mine), rs["same"], rs["zero"]), (len(sleeve), len(sleeve), 0))
+        for _, t in mine.iterrows():
+            bars = self.long.xs(t["instrument"], level="instrument")
+            level = bars["high"].iloc[bars.index.get_loc(t["entry_time"]) - 1]  # the buy-stop's
+            self.assertEqual(t["qty"], np.floor(BS.RISK / (level - t["stop"]) + 1e-9))
+        for engine in ("python", "rust"):
+            other = BS.backtest(self.long, "pattern", "none", engine=engine, by_risk=True)
+            self.assertTrue(st.same_bits(res, other), engine)
 
     def test_python_and_rust_agree(self):
         for variant in st.VARIANTS:

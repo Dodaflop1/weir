@@ -426,6 +426,9 @@ class _Model:
         if p.dividends is not None:  # their cash is in no fill and no charge: the record would need a kind for it
             raise ValueError(f"`{p.name}` is paid cash dividends (`dividends=\"cash\"`, design 0020): they can't be "
                              "reconciled yet")
+        if not self.portfolio and p.ir.scaling:  # adds, parts and legs: a bar has more fills than two exits and an entry
+            raise ValueError(f"`{p.name}` adds to its trades or closes them in parts (`pyramiding=`, `leg()`, `part()`, "
+                             "design 0036, phase 5): it can't be reconciled yet")
         if self.portfolio and (p.fills == "close" or p.absent == "last_close"):
             raise ValueError(f"`{p.name}` can't trade live (`fills=\"close\"` or `absent=\"last_close\"`), so there "
                              "are no real fills to reconcile")
@@ -535,12 +538,14 @@ class _Model:
                             self._listed(name, i, o, abs(cut), t)
                             self.orders[o["id"].partition(".")[0]].side = (cut > 0) - (cut < 0)
                         continue
-                    asked = held if o["reason"] != "entry" else self._entry_size()
+                    asked = held if o["reason"] != "entry" else self._entry_size() if o["qty"] is None else o["qty"]
                     self._listed(name, i, o, asked, t)
 
     def _entry_size(self) -> float:
-        size = self.program.size
-        return float(size.value) if size is not None and size.mode == 0.0 else NAN
+        """What an entry asks for before it fills, when that is one number: not a series', nor what a lot rounds."""
+        size = self.program.size_used  # the rules' `Orders(size=)`, or the decorator's
+        fixed = size.mode == 0.0 and isinstance(size.value, (int, float)) and self.program.lot is None
+        return float(size.value) if fixed else NAN
 
     def _lots(self, inputs, labels) -> None:
         """Each instrument's lot, when it is a constant or an input column."""

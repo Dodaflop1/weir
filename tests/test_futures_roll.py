@@ -144,6 +144,10 @@ class Compatibility(unittest.TestCase):
     NEW.add("p1_explain_W0948")  # LUC-179: a paper run's bars that never came
     NEW |= {"p1_explain_W0945", "p1_explain_W0946"}  # design 0031: real fills against the model's
     NEW |= {f"p1_explain_W0{c}" for c in (925, 926, 927, 928, 929)}  # design 0027's dataset ledger
+    NEW |= {f"p1_explain_{c}" for c in ("W0233", "W0952", "W0953", "W0954")}  # design 0036's phase 3: sizing
+    NEW |= {f"p1_explain_{c}" for c in ("W0230", "W0231")}  # design 0036's phase 4: trade state
+    NEW |= {f"p1_explain_{c}" for c in ("W0956",)}  # design 0036's phase 5: scaling
+    NEW |= {f"p1_explain_{c}" for c in ("W0949", "W0957")}  # design 0036, §18: a trade without its stop, a dead entry
     NEW |= {"p1_explain_W0917", "p1_explain_W0919"}  # the documentation check before 0.9.0: two live warnings had no explanation
     NEW |= {f"p1_explain_W0{c}" for c in (937, 938, 939, 983, 984)}  # how a table is laid out
     NEW |= {"p1_explain_W0935", "p1_explain_W0936"}  # design 0028's calendar checks (phase 2)
@@ -153,6 +157,8 @@ class Compatibility(unittest.TestCase):
     CHANGED |= {"p1_explain_W0220", "p1_explain_W0221"}  # LUC-150: they name where `restated=` really is
     CHANGED.add("p1_explain_W0219")  # design 0020's phase 4, merged since: a dividend pushed twice too
     CHANGED |= {f"p1_explain_W021{c}" for c in (4, 5, 6)}  # design 0020's phase 5: back-adjusted prices
+    # design 0036's phase 5 adds a paragraph to each: test_scaling checks the rest
+    CHANGED |= {"p1_explain_W0232", "p1_explain_W0405"}
     CHANGED |= {"p1_explain_W0913"}  # W0913 names liquidations too (0022 §13)
     # the documentation check before 0.9.0 corrects these explanations
     CHANGED |= {f"p1_explain_W{c:04}" for c in (105, 212, 301, 401, 402, 501, 934, 240)}

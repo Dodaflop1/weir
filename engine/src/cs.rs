@@ -261,6 +261,34 @@ pub(crate) enum Bug {
     NonPositivePriceTraded,
     /// `percent_of_equity()` sized from a negative cash balance, flipping the entry's side (LUC-128).
     SizedFromNegativeEquity,
+    /// A quantity fixed at the decision (`size_at="decision"`, design 0036 phase 3) sized again at the fill.
+    DecidedSizeRecomputed,
+    /// The trade's state written after the bar's orders (design 0036 phase 4): the rules read last bar's trade.
+    TradeStateLate,
+    /// The feedback region run node by node over a block of rows, like any other column (design 0036, D11).
+    RegionColumnwise,
+    // pyramiding and partial exits (design 0036 phase 5, §8)
+    /// An add's average price computed in another order of operations.
+    AddAverageReordered,
+    /// The entry commissions subtracted at the first part closed instead of the fill that leaves the position flat.
+    EntryCommissionOnFirstPart,
+    /// A target leg that fills once more after it has filled.
+    LegFillsTwice,
+    /// After an add inside a bar, the path still ends at the open: a leg the add gave units to fills at a price the
+    /// bar passed before it, or never, instead of on the rest of the path.
+    HeldFromOpenAfterAdd,
+    /// An entry cut by margin or a volume cap left at a fraction of a lot.
+    PartOfALotAfterACut,
+    /// The legs' quantities kept when the position adds.
+    LegsNotResizedByAdd,
+    /// `from_entry` levels fixed with the first entry kept after an add, instead of priced from the new average.
+    LevelsKeptAfterAdd,
+    /// A resting add filled before a stop that the bar's path reaches first.
+    AddBeforeTheStop,
+    /// A resting add kept as a new entry once its position has closed.
+    AddKeptAfterExit,
+    /// What a part left of the position kept after the account's limit was reached by that part's fill.
+    RestKeptAfterBreach,
     /// `notional()` / `percent_of_equity()` sized at a price at or below 0, or one whose division overflows, and
     /// `risk()` at a distance whose division overflows (the old division): an infinite or side-flipped entry
     /// instead of none (LUC-111).

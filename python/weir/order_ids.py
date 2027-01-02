@@ -86,8 +86,9 @@ class StrategyIds:
         o.position = step.values["position"]
         o.trade = UNKNOWN if o.position != 0.0 else None
         for it in (*step._waiting, *step.intents):
-            if it["reason"] == "entry":
-                o.entry = (UNKNOWN, dict(it))
+            if it["reason"] in ("entry", "add"):
+                reason = it["reason"] if it["reason"] == "entry" else f"add{int(step.values['entries'])}"
+                o.entry = (UNKNOWN, dict(it), reason)
             elif it["type"] == "market":
                 o.exit = (UNKNOWN, it["reason"])
 
@@ -103,7 +104,7 @@ class StrategyIds:
         split = engine_py.split_ratio(given[self.strategy.SPLIT_INPUT]) if self.strategy.splits else 1.0
         orders, fills = o.step(t, step, given, split)
         if o.entry is not None:  # kept for the next bar: the step's own dicts are the caller's, to change
-            o.entry = (o.entry[0], dict(o.entry[1]))
+            o.entry = (o.entry[0], dict(o.entry[1]), o.entry[2])
         for order, oid in zip(step.expected_fills, fills, strict=True):
             # with account rules an exit can be one that no output shows: nobody knows which order it was
             order["id"] = oid if order["kind"] != "unknown" else None

@@ -2,7 +2,7 @@
 //!
 //! Signals are written and compiled in Python, which checks units and
 //! lookahead, and saved with `signal.save("name.weir-ir")`. That file (text,
-//! IR 7 to 28, which names every input and output) loads here with
+//! IR 7 to 31, which names every input and output) loads here with
 //! [`Program::load`] as a [`Program`];
 //! a [`Stream`] runs it one tick at a time for live trading, and
 //! [`Program::backtest`] runs it over whole columns. Both produce the same
@@ -104,6 +104,26 @@
 //! the stop at the entry price once the trade has gone far enough. Bit 9 of
 //! the flag word; the broker reads the activation level and the offset as
 //! inputs, and appends 2 outputs (`best_price`, `stop_floor`).
+//!
+//! **Sizing** (IR 29, design 0036 phase 3): a strategy's size may be a series,
+//! read at the close that decides the entry; `size_at="decision"` fixes the
+//! quantity there, and `lot=` rounds it toward zero to whole lots. Bit 14 of
+//! the flag word; the broker reads the size and the lot as inputs, and appends
+//! 4 outputs (`entry_size`, `size_invalid`, `size_zero`, `cash_short`).
+//!
+//! **Trade state** (IR 30, design 0036 phase 4): a strategy's rules may read
+//! their own trade (its side, entry price, bars, open profit, R, best price,
+//! ...). The `trade` op runs its broker's fills and gives the trade at the
+//! bar's close; the broker then places the orders the rules return. Bit 15 of
+//! the flag word; no inputs or outputs of its own. A backtest runs the nodes
+//! between the two row by row, and every other node as before.
+//!
+//! **Scaling** (IR 31, design 0036 phase 5): a strategy may add to its position
+//! (`pyramiding=`), close a fraction of it at the next open (`part()`), and
+//! have up to three targets that each close a part (`leg()`). Bit 16 of the
+//! flag word; the broker reads the legs' fractions and levels as inputs, and
+//! appends 6 to 29 outputs: a slot for each exit a bar can have, the entries,
+//! and what each leg still has to close.
 //!
 //! **Restarts** (design 0006, D7): [`Stream::snapshot`] saves a stream's
 //! exact state as bytes and [`Stream::restore`] brings it back, continuing
@@ -336,7 +356,7 @@ pub struct PanelOverflows {
 
 impl Program {
     /// Parse IR text: a file saved by Python's `signal.save(path)` (IR 7
-    /// to 28: a higher number has more features, and a file's is that of the
+    /// to 31: a higher number has more features, and a file's is that of the
     /// newest feature its program uses), or the text of
     /// `signal.ir.to_text()` (IR 1–6).
     ///
@@ -1660,6 +1680,11 @@ impl fmt::Display for LoadError {
             LoadError::Io(e) => write!(f, "cannot read the IR file: {e}"),
             LoadError::UnsupportedVersion { found, min, max, writer } => {
                 write!(f, "unsupported IR version {found}: this engine reads IR {min} to {max}")?;
+                if (*min..=*max).contains(found) && ir::RESERVED_VERSIONS.contains(found) {
+                    // numbers other designs hold: no released engine reads them yet
+                    write!(f, " except {}, which are reserved for designs this engine doesn't have yet",
+                           ir::RESERVED_VERSIONS.map(|v| v.to_string()).join(" and "))?;
+                }
                 if let Some(w) = writer {
                     write!(f, "; the file was written by {w}")?;
                 }
@@ -2317,3 +2342,7 @@ mod adjust_tests;
 mod split_tests;
 #[cfg(test)]
 mod dividend_tests;
+#[cfg(test)]
+mod trade_tests;
+#[cfg(test)]
+mod scaling_tests;

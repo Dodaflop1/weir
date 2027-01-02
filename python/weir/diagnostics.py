@@ -463,6 +463,25 @@ take a value on the input's own clock (`eps.at_open`'s for `eps.at_open.*`).""",
 (design 0023, §3.5) need a point-in-time table with a `period` column:
 `Events(..., period=True, vintage="pit")`. A `vintage="restated"` table has
 no first print to recover.""",
+    "W0230": """An order that fills with the bar, decided from the trade.
+
+A strategy's rules can read their own trade (`trade: Trade`, design 0036,
+phase 4): its fields are as of the bar's close, after every fill of that bar.
+`exit_on_close=`, `open_volume=`, `funding=` and `borrow=` are used while the
+bar's orders fill, so they can't depend on what the trade looks like
+afterwards. A `lag` doesn't change that: it still reads the trade. Use
+`exit=` with the same condition. It is decided at the close and fills at the
+next open. Everything else in `Orders` may read the trade.""",
+    "W0231": """A `Trade` where there is none, or read in a way that can't run.
+
+Only a `@strategy`'s rules have a trade of their own, and one is enough: a
+second `Trade` parameter, or one in a `@signal` or a `@portfolio`, is
+refused. `trade.open_r` needs a stop, since R is the distance from the entry
+to the stop the trade started with. And a `cs_*` function (`cs_rank`, ...)
+can't sit between the trade and the orders: each instrument's trade is
+followed on its own, bar by bar, so its orders can't wait for every other
+instrument's trade. Rank the prices or signals instead, and read the trade
+outside the ranking.""",
     "W0232": """An order option out of range.
 
 Design 0036's order options are checked when the strategy compiles:
@@ -479,7 +498,24 @@ Phase 2's options are checked the same way: `exits_on_fill_bar=` is `True`
 or `False`; a `trail(distance)` given as a constant (or `from_entry(r)` with
 a constant `r`) has a distance of at least 0; `Breakeven(moves=)` is
 `"stop"` or `"target"`, and `moves="target"` (today's `breakeven=level`,
-which pins the target) takes no offset.""",
+which pins the target) takes no offset.
+
+So are phase 5's: `pyramiding=` is a whole number from 1 (no adds) to 16; a
+list of targets has 1 to 3 legs; a fraction given as a constant, in
+`part(x)` or `leg(level, x)`, is above 0 and at most 1. A series of fractions
+is read bar by bar instead: `part(x)` closes nothing where `x` is NaN or not
+above 0, and everything where it is 1 or more. The last target closes whatever
+is left, so it takes no fraction (or `1.0`): `target=[leg(a, 0.5), leg(b)]`. A condition
+isn't a fraction: `part(where(cond, 0.5, 0.0))`.""",
+    "W0233": """A `lot=` that isn't a lot.
+
+`@strategy(lot=...)` (design 0036, D5) is the smallest quantity the venue
+trades: `lot=1` for whole shares, `lot=0.001` for a coin. Every entry's size
+is rounded toward zero to whole lots. It is a positive decimal with at most
+15 places, or the name of a `Volume` input that holds each instrument's lot.
+0, a negative number, NaN and 1/3 aren't lots; leave `lot=` out to trade
+fractions. A strategy on a futures chain trades whole contracts already, so
+its lot is a whole number.""",
     "W0301": """Invalid window or lag, or a function that takes no series.
 
 Windows and lags must be constants known at compile time: a whole number of
@@ -578,7 +614,15 @@ Design 0022's `Orders` fields need their settings on the strategy:
 `margin=Margin(...)`; `borrow=` (percent a year, NaN = not borrowable) needs
 `borrow_pct=`, the rate a short already open accrues at where the series is
 NaN; `funding=` (a `Price`: the funding per unit held on the bar) needs
-`bar=`, the bar length that assigns settlements to bars.""",
+`bar=`, the bar length that assigns settlements to bars.
+
+Adding to a position and closing it in parts (`pyramiding=`, `part()`, a
+`target=` of several `leg()`s; design 0036, D13 to D16) are refused with
+`capacity=`, where volume could fill only part of a leg, and with `margin=`,
+whose initial margin is checked on an account without a position. Several
+targets are refused with `breakeven=level`, which moves the one target to the
+entry price: `Breakeven(trigger, moves="stop")` moves the stop instead. In a
+list, each target is a `leg(level, fraction)`, and the last a `leg(level)`.""",
 }
 
 
@@ -1277,6 +1321,57 @@ to the constants silently. An explicit `initial_short` or
 `maintenance_short` wins over the series for shorts."""
 
 
+EXPLANATIONS["W0952"] = """Runtime warning: entries not placed because they had no valid size.
+
+A size given as a series (`Orders(size=risk(x))`, design 0036, D4) is read at
+the close that decides the entry. Where it is NaN (often a warm-up), zero,
+negative or infinite, no order is placed; an entry already resting stays, and
+a reversal keeps the position it would have closed. With
+`size_at="decision"` the quantity itself is worked out there, so the same
+goes for a `percent_of_equity` size on an account with no equity, a `risk`
+size whose stop is at the entry price, and a lot input that isn't a positive
+decimal. `size_invalid` marks the bars; the warning comes once per backtest
+with the count and the first bar."""
+
+
+EXPLANATIONS["W0953"] = """Runtime warning: entries whose size rounded to 0 lots.
+
+With `lot=` (design 0036, D5) every size is rounded toward zero to whole lots:
+$50 of a $60 share in lots of 1 is 0 shares, so nothing is bought. With
+`size_at="decision"` the order is never placed; sized at the fill, it goes out
+and buys nothing. So is an entry that a volume cap or the initial margin cuts
+to less than one lot at the fill. Size larger, or use the venue's own, smaller
+lot. `size_zero`
+marks the bars; the warning comes once per backtest with the count and the
+first bar."""
+
+
+EXPLANATIONS["W0954"] = """Runtime warning: buys that cost more than the account's cash.
+
+`size_at="decision"` (design 0036, D5) fixes the quantity at the decision
+close. If the price is higher when the order fills, that quantity costs more:
+100% of a $1,000 account at a close of $40 is 25 shares, which cost $1,250 at
+an open of $50. The backtest fills it, as if the account could borrow; a cash
+account's broker would refuse it. It is also counted when the size is larger
+than the account to begin with. Size below 100% (`percent_of_equity(95)`), or
+give the strategy `margin=`, which cuts the entry at the fill. Shorts, and
+contracts with a point value, aren't counted. `cash_short` marks the bars; the
+warning comes once per backtest with the count and the first bar."""
+
+
+EXPLANATIONS["W0956"] = """Runtime warning: entries with a target leg of 0 units.
+
+`target=[leg(level, x), ...]` (design 0036, D14) fixes how many units each leg
+closes when the position opens, and again when it adds: the fraction `x` of
+the position, rounded toward zero to whole lots. A quarter of 3 shares is 0,
+so that leg would sell nothing. Its fraction goes to the next leg instead: a
+quarter and a half of 3 shares become one leg of 2, at the second level. The
+same happens where a series of fractions is NaN, zero or negative at the close
+that decides the entry. Use larger positions, fewer legs, or a smaller lot.
+`leg_merged` marks the bars; the warning comes once per backtest with the
+count and the first bar."""
+
+
 EXPLANATIONS["W0955"] = """Runtime warning: stop-limit requests with the limit on the wrong side of the stop.
 
 A buy `stop_limit(stop, limit)` (design 0036, D2) caps the price paid, so its
@@ -1352,6 +1447,50 @@ Thin stocks have minutes without a trade, and many vendors send no bar for
 them: then there is nothing to do. Otherwise look at the feed, or at the
 calendar if whole hours or days are missing. A bar that comes after a later one
 was used is late, not missing twice: it is dropped, with W0903."""
+
+
+EXPLANATIONS["W0949"] = """Runtime warning: trades that never had the stop the strategy sets.
+
+The strategy gives `stop=`, but some trades ran without a stop from their
+first bar to their last. A live account would have had no protection either.
+
+The usual causes:
+
+- The stop is given only on the signal's bar, `stop=where(signal, level,
+  nan)`. It is read again at every close of the trade, where it is NaN. Use
+  `frozen=True`, which reads it once, at the close that decides the entry.
+- The target is NaN there. The two are set together, so a blank target keeps
+  the stop out too.
+- The stop reads the trade before there is one. `stop=where(trade.open_r >
+  1.0, a, b)` is NaN when the entry is decided, so the trade opens without a
+  stop, its R is NaN, and the stop stays NaN. Say what holds without a
+  position: `where(both(trade.in_position, trade.open_r > 1.0), a, b)`.
+- The stop needs history, or a column, that isn't there yet.
+
+A stop that is missing on some bars of a trade, but not on all, isn't counted.
+Neither is a trail that waits for its `activate=` price, a trade that opened
+and closed before any close, one already open when the data begin, nor one
+still open when they end: its stop may not have been due yet. If some trades
+are meant to have no stop, the warning can be ignored. It comes once per
+backtest, with the count and the first such trade."""
+
+
+EXPLANATIONS["W0957"] = """Runtime warning: an entry that can never open a trade.
+
+The entry reads the strategy's own trade in a way that never holds without
+one, so the first trade never comes. Without a position, `trade.bars`, the
+prices and the profits are NaN, and a comparison with NaN is NaN, not false:
+`entry=~(trade.bars >= 3.0)` is NaN, and buys nothing. An entry that asks for
+`trade.in_position` waits for a position too. The same goes for a size or an
+entry price that is NaN without a position, and for `size=risk(...)` when the
+stop is: there is no distance to work out the size from.
+
+Say what holds without a position: `either(~trade.in_position, trade.bars <
+3.0)`, or `where(both(trade.in_position, trade.open_profit < 0.0), 0.0, 1.0)`.
+
+Weir works this out from the rules, not from the data, so a strategy that
+merely found no entry isn't warned about. It comes once per backtest that
+made no trade."""
 
 
 EXPLANATIONS["W0950"] = """Runtime warning: fills at the open capped by the fill bar's own volume.

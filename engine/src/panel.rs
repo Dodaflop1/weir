@@ -29,7 +29,7 @@
 //! parser's checks, noted where it matters).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
-use crate::batch::{eval_node, plan, take_outputs};
+use crate::batch::{eval_node, plan, run_region, schedule, take_outputs};
 use crate::cs::{account_sum, cs_row, planted, Bug, Cs, CsOp};
 use crate::ir::{reserve_time_windows, Ir, Op};
 use crate::kernels::{output, Overflow, NAN};
@@ -293,9 +293,29 @@ fn execute(ir: &Ir, layout: &Layout, compact: &[Vec<f64>], n: usize, t: usize,
     let mut scratch = Scratch::default();
     scratch.resize(n);
     let mut block = CsBlock::new(n);
-    for i in 0..ir.ops.len() {
+    for i in schedule(ir) {
         match &ir.ops[i] {
             Op::Input(_) | Op::Slot(_) => continue,
+            Op::Trade(_) => {
+                // design 0036, D11: the feedback region, each lane's row by row on its own steps
+                let Some(g) = &ir.region else { continue };
+                let mut mine: Vec<Vec<f64>> = g.exports.iter().map(|&e| std::mem::take(&mut bufs[slot[e]])).collect();
+                let mut vals = vec![NAN; ir.ops.len()];
+                for l in 0..n {
+                    let (a, b) = (off[l], off[l + 1]);
+                    let cols: Vec<&[f64]> =
+                        g.reads.iter().map(|&j| &column(ir, j, compact, &bufs, &slot)[a..b]).collect();
+                    let mut outs: Vec<&mut [f64]> = mine.iter_mut().map(|o| &mut o[a..b]).collect();
+                    let mut local = Overflow::default();
+                    run_region(g, &mut lane_ops[l], &mut vals, &cols, &mut outs, b - a, &mut local, 0);
+                    if local.count > 0 {
+                        overflow.add(local.count, steps[a + local.first_row], l);
+                    }
+                }
+                for (o, &e) in mine.into_iter().zip(&g.exports) {
+                    bufs[slot[e]] = o;
+                }
+            }
             Op::Cal(c) => {
                 // a calendar field (LUC-119): its timestamp input's gathered column, cell by cell
                 let mut mine = std::mem::take(&mut bufs[slot[i]]);

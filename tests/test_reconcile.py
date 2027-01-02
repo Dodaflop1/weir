@@ -68,8 +68,10 @@ def text(rows, columns=R.FILL_COLUMNS):
     return "# weir-fills 1\n" + out.getvalue()
 
 
-# the corpus, less the one program that can't be reconciled yet
-CASES = [(n, s, df) for n, s, df in random_cases() + panel_cases() + feature_cases() if n != "splits portfolio"]
+# the corpus, less the programs that can't be reconciled yet (`Refusals`)
+REFUSED = {"splits portfolio": "cash in lieu", "scaling": "closes them in parts"}
+CASES = [(n, s, df) for n, s, df in random_cases() + panel_cases() + feature_cases()
+         if n not in REFUSED and not getattr(s.ir, "scaling", False)]
 
 
 @strategy(size=units(100), sleeves=3, costs=Costs(slippage=0.01))
@@ -1279,9 +1281,10 @@ class Refusals(unittest.TestCase):
         df = flip_log(1)
         with self.assertRaisesRegex(TypeError, "needs a"):
             reconcile(lambda: 0, df, record([]))
-        name, s, frame = next(c for c in feature_cases() if c[0] == "splits portfolio")
-        with self.assertRaisesRegex(ValueError, "cash in lieu"):
-            reconcile(s, frame, record([]))
+        for name, s, frame in feature_cases():
+            if name in REFUSED:
+                with self.subTest(name), self.assertRaisesRegex(ValueError, REFUSED[name]):
+                    reconcile(s, frame, record([]))
 
         @weir.signal
         def plain(close: Price) -> Ratio:

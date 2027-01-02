@@ -315,6 +315,10 @@ class Compatibility(unittest.TestCase):
         account += ["explain_W0948"]  # LUC-179: a paper run's bars that never came
         account += ["explain_W0945", "explain_W0946"]  # design 0031: real fills against the model's
         account += [f"explain_W0{c}" for c in (925, 926, 927, 928, 929)]  # design 0027's dataset ledger
+        account += [f"explain_{c}" for c in ("W0233", "W0952", "W0953", "W0954")]  # design 0036's phase 3: sizing
+        account += [f"explain_{c}" for c in ("W0230", "W0231")]  # design 0036's phase 4: trade state
+        account += [f"explain_{c}" for c in ("W0956",)]  # design 0036's phase 5: scaling
+        account += [f"explain_{c}" for c in ("W0949", "W0957")]  # design 0036, §18: a trade without its stop, a dead entry
         account += ["explain_W0917", "explain_W0919"]  # the documentation check before 0.9.0: two live warnings had no explanation
         account += [f"explain_W0{c}" for c in (937, 938, 939, 983, 984)]  # how a table is laid out
         account += ["explain_W0935", "explain_W0936"]  # design 0028's calendar checks (phase 2)
@@ -338,6 +342,8 @@ class Compatibility(unittest.TestCase):
                    and k not in ("explain_W0220", "explain_W0221",  # LUC-150: they name the real `restated=`
                                  "explain_W0903",  # W0903: a tick the live panel already had
                                  "explain_W0209")  # W0209 says when a Category column must hold codes
+                   # design 0036's phase 5 adds a paragraph to each: test_scaling checks the rest
+                   and k not in ("explain_W0232", "explain_W0405")
                    and k not in [f"explain_W0{c}" for c in (930, 931, 932, 933)]]  # and the data checks' say that a signal skips them
         self.assertEqual(changed, [])
 
