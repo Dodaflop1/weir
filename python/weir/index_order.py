@@ -234,6 +234,14 @@ def levels(index, columns=None) -> Order | None:
     return Order(*pair, kinds, False, wide)
 
 
+def may_be(names, second) -> bool:
+    """Whether ``levels`` can find anything in a panel whose first level isn't dates, from the levels' ``names`` and
+    one value of the second: if not, the values needn't be kept to ask it."""
+    import pandas as pd
+    return (_says(names[0], _INSTRUMENT) and _says(names[1], _TIME)
+            or _kind(pd.Index(second)) in ("dates", "text", "days", "us"))
+
+
 def _counts(values) -> bool:
     """Whether numbers are 0, 1, 2, ... or 1, 2, 3, ...: a count of bars as well as ids."""
     x = _numbers(values)

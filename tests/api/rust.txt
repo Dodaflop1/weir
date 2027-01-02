@@ -2,6 +2,11 @@
 # compares it with the code. Don't edit it by hand:
 #   python scripts/rust_api.py --add      add what is new
 #   python scripts/rust_api.py --accept   accept every change, to this file and to rust_accepted.txt
+weir_signals::BatchRun: struct
+weir_signals::BatchRun as Clone: impl
+weir_signals::BatchRun as Debug: impl
+weir_signals::BatchRun::program: fn(&self) -> &Program
+weir_signals::BatchRun::run: fn(&mut self, &[&[f64]], &mut [f64]) -> Result<Overflows, TickError>
 weir_signals::ChainBars: struct<'a> [provisional]
 weir_signals::ChainBars.close: &'a [f64] [provisional]
 weir_signals::ChainBars.contract: &'a [usize] [provisional]
@@ -221,6 +226,13 @@ weir_signals::Overflows as Default: impl
 weir_signals::Overflows as Eq: impl
 weir_signals::Overflows as PartialEq: impl
 weir_signals::Overflows {}: every field is public
+weir_signals::PanelBatchRun: struct
+weir_signals::PanelBatchRun as Clone: impl
+weir_signals::PanelBatchRun as Debug: impl
+weir_signals::PanelBatchRun::add_lanes: fn(&mut self, usize)
+weir_signals::PanelBatchRun::lanes: fn(&self) -> usize
+weir_signals::PanelBatchRun::program: fn(&self) -> &Program
+weir_signals::PanelBatchRun::run: fn(&mut self, &[&[f64]], &[usize], &[usize], usize, &mut [f64]) -> Result<PanelOverflows, TickError>
 weir_signals::PanelOverflows: struct #[non_exhaustive]
 weir_signals::PanelOverflows.count: u64
 weir_signals::PanelOverflows.first: Option<(usize, usize)>
@@ -269,6 +281,7 @@ weir_signals::Program::backtest_panel_long: fn(&self, &[&[f64]], &[usize], &[usi
 weir_signals::Program::backtest_panel_long_events: fn(&self, &[&[f64]], &[usize], &[usize], usize, usize, &[EventColumns<'_>], &mut [f64]) -> Result<PanelOverflows, TickError>
 weir_signals::Program::backtest_panel_long_events_with_actions: fn(&self, &[&[f64]], &[usize], &[usize], usize, usize, &[EventColumns<'_>], Option<&[usize]>, usize, &mut [f64]) -> Result<PanelOverflows, TickError>
 weir_signals::Program::backtest_panel_long_outputs: fn(&self, &[&[f64]], &[usize], &[usize], usize, usize, &[usize], &mut [f64]) -> Result<PanelOverflows, TickError>
+weir_signals::Program::batch_run: fn(&self) -> BatchRun
 weir_signals::Program::contract_dates: fn(&self, usize) -> Option<(f64, f64)> [provisional]
 weir_signals::Program::contract_index: fn(&self, &str) -> Option<usize> [provisional]
 weir_signals::Program::contracts: fn(&self) -> Option<&[Box<str>]> [provisional]
@@ -285,6 +298,7 @@ weir_signals::Program::load: fn(impl AsRef<Path>) -> Result<Program, LoadError>
 weir_signals::Program::name: fn(&self) -> Option<&str>
 weir_signals::Program::output_index: fn(&self, &str) -> Option<usize>
 weir_signals::Program::outputs: fn(&self) -> &[OutputSpec]
+weir_signals::Program::panel_batch_run: fn(&self, usize) -> PanelBatchRun
 weir_signals::Program::panel_stream: fn(&self) -> PanelStream
 weir_signals::Program::reads_ir_version: fn(u32) -> bool
 weir_signals::Program::run_chain: fn(&self, &ChainBars<'_>, Option<&ChainOpenInterest<'_>>) -> Result<ChainRun, TickError> [provisional]

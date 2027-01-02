@@ -242,7 +242,8 @@ class PlantedInPython(unittest.TestCase):
             "removed: weir.CheckReport.facts[missing_times]", "changed: weir.Strategy.live().warmup()"})
         self.assertIn("removed: weir.Result.stats()[profit_factor] (key: number)", broken)
         self.assertIn("changed: weir.Result.stats()[halves]: was 'key: tuple', is 'key: str'", broken)
-        self.assertEqual(new, ["new: weir.Result.trades[money] (column)",
+        self.assertEqual(new, ["new: weir.ChunkedResult.trades[money] (column)",
+                               "new: weir.Result.trades[money] (column)",
                                "new: weir.Strategy.live().update().intents[stop entry][level] (key: number)",
                                "new: weir.Strategy.live(contracts=...).update().intents[stop entry][level] "
                                "(key: number [provisional])"])

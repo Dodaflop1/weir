@@ -1,8 +1,12 @@
 """Features of different designs in one program: what each design's own tests can't see (written for the rehearsal
 of the merges after 0.9.0)."""
 
+import contextlib
 import functools
+import importlib.util
 import os
+import random
+import shutil
 import sys
 import tempfile
 import unittest
@@ -15,17 +19,23 @@ import pandas as pd
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import test_broker_dividends as dv  # noqa: E402
+import test_chunked as tc  # noqa: E402
 import test_scaling as sc  # noqa: E402
+import test_sizing as sz  # noqa: E402
+import test_stressed_broker as sb  # noqa: E402
 import test_trade_state as ts  # noqa: E402
 import weir  # noqa: E402
 from test_broker_dividends import ENGINES, quiet, same, swept, with_dividends  # noqa: E402
-from weir import (Orders, Price, Time, TrainingSet, Weights, lag, portfolio, rolling_mean, strategy,  # noqa: E402
-                  training_set, units, where)
+from weir import (Orders, Price, Time, TrainingSet, Weights, lag, portfolio, rolling_mean, signal,  # noqa: E402
+                  strategy, training_set, units, where)
 from weir import Category, Ratio, from_entry, leg  # noqa: E402
 from weir import fragility  # noqa: E402
 from weir.labels import fwd_return  # noqa: E402
 from weir.orders import Strategy  # noqa: E402
 from weir.reconcile import SimBroker, reconcile  # noqa: E402
+
+HAS_PYARROW = importlib.util.find_spec("pyarrow") is not None
 
 
 def bars(n=60, seed=1, **more):
@@ -152,8 +162,8 @@ class DividendsOnTheOrderLayer(unittest.TestCase):
         self.assertGreater(min(paid, parts), 100, (paid, parts))
 
     def test_the_dividends_count_the_rules_point_value(self):
-        """``trades.dividends`` with a size given in ``Orders(size=)``, as with one in the decorator: alone, in a panel
-        and in parts."""
+        """``trades.dividends`` with a size given in ``Orders(size=)``, as with one in the decorator: alone, in a panel,
+        in parts and in chunks."""
         n = 8
         df = pd.DataFrame({"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "_split": 1.0, "_cash": 0.0},
                           index=pd.date_range("2026-01-05", periods=n, freq="D", tz="UTC"))
@@ -172,9 +182,10 @@ class DividendsOnTheOrderLayer(unittest.TestCase):
             for sleeves, data in ((None, df), (2, panel)):
                 kw = dict(capital=1e5, dividends="cash", **({} if sleeves is None else {"sleeves": sleeves}))
                 for s in (Strategy(rules({}, parts), "s", size=size, **kw), Strategy(rules({"size": size}, parts), "s", **kw)):
-                    t = quiet(s.backtest, data).trades
-                    self.assertEqual(t["dividends"].tolist(), [50.0] * (sleeves or 1))
-                    self.assertEqual(t["pnl"].tolist(), [50.0] * (sleeves or 1))
+                    for source in (data, weir.chunks([data[:6], data[6:]])):
+                        t = quiet(s.backtest, source).trades
+                        self.assertEqual(t["dividends"].tolist(), [50.0] * (sleeves or 1))
+                        self.assertEqual(t["pnl"].tolist(), [50.0] * (sleeves or 1))
 
     def test_the_trade_reads_its_dividends(self):
         """``trade.open_pnl`` has the dividends paid, so on every bar the closed P&L and it are the equity's change."""
@@ -368,6 +379,155 @@ class CrossSectionsOfLabels(unittest.TestCase):
             self.assertEqual({d.code for d in e.exception.diagnostics}, {"W0108"})
 
 
+class InChunks(unittest.TestCase):
+    """0032: whatever the other designs keep (a delay's line, a resting part or leg, the trade's own values, a dividend
+    due in a gap between two chunks) goes on in the next chunk, and what they write is in the ``ChunkedResult``: the
+    whole backtest's bits and warnings, on both engines."""
+
+    def corpus(self, cases, codes=(), most=(1, 9, 80), engines=ENGINES):
+        rng, said, trades, programs = random.Random(3), set(), 0, []
+        for k, (label, s, df) in enumerate(cases):
+            e, df = engines[k % len(engines)], tc.by_time(df) if isinstance(df.index, pd.MultiIndex) else df
+            with self.subTest(label, engine=e):
+                said |= {w[:5] for w in tc.told(s.backtest, df, engine=e)[1]}
+                whole = tc.compare(self, s, df, rng, e, freqs=("B",), most=most[k % len(most)])
+                trades += len(getattr(whole, "trades", ()))
+            programs.append(s)
+        self.assertLessEqual(set(codes), said)
+        return trades, programs
+
+    def test_dividends_with_sizes_trades_parts_and_legs(self):
+        n, _ = self.corpus([(label, s, df) for label, _, s, df in dividend_cases()], {"W0953", "W0956"})
+        self.assertGreater(n, 500)
+
+    def test_scaling_and_the_trade(self):
+        n, made = self.corpus([(sp["seed"], s, df) for sp, s, df, _ in sc.corpus()[:36] + sc.panel_corpus()[:10]])
+        self.assertGreater(n, 500)
+        self.assertGreater(sum("exit3_price" in s.bar_columns for s in made), 5)
+        self.corpus([(sp["seed"], *runs["read"][:2]) for sp, _, runs in ts.corpus()[:20]])
+        self.corpus([(sp["seed"], runs["read"], df) for sp, df, runs in ts.panel_corpus()[:8]])
+
+    def test_sizes(self):
+        self.corpus([(sp["seed"], s, df) for sp, s, df, _ in sz.single_corpus()[:20]]
+                    + [(seed, s, df) for seed, s, df, _ in sz.wide_corpus()[:20] + sz.panel_corpus()[:10]],
+                    {"W0952", "W0953", "W0954"})
+
+    def test_dividends_and_splits(self):
+        self.corpus([c[:3] for c in dv.corpus()])
+        rng = np.random.default_rng(6)
+        for seed in range(12):
+            df, r = dv.pf_panel(6_500 + seed, False)
+            df = with_dividends(dv.pf_split(df, r, n=3, qs=(2.0, 3.0, 0.25, 1.0 / 3.0)), rng)
+            self.corpus([(seed, dv.paying_pf(seed, lots=seed % 3 != 2, tick=None), df)])
+
+    def test_dividends_from_an_actions_table(self):
+        """The first row of a chunk takes the dividends and splits due since the last row of the one before."""
+        def rules(t: Time, open: Price, high: Price, low: Price, close: Price):
+            return Orders(entry=where(close > rolling_mean(close, 5), 1.0, -1.0), when_in_position="reverse")
+
+        def held(open: Price, close: Price):
+            return Weights(where(close > rolling_mean(close, 5), 0.5, 0.0))
+        one = weir.Strategy(rules, "one", size=units(100), dividends="cash", capital=1e6)
+        many = weir.Strategy(rules, "many", size=units(100), dividends="cash", capital=1e6, sleeves=2)
+        pf = portfolio(dividends="cash")(held)
+        rng = np.random.default_rng(2)
+        for seed in range(6):
+            a, b = (bars(80, seed=seed + j)[rng.random(80) > 0.4] for j in (0, 50))
+            days = pd.date_range("2026-01-03", periods=90, freq="D", tz="UTC")
+            table = pd.concat([pd.DataFrame({"effective": days[np.sort(rng.choice(90, 14, replace=False))],
+                                             "kind": ["dividend", "dividend", "split", "dividend", "dividend"] * 2 + ["dividend"] * 4,
+                                             "value": [0.5, 0.25, 2.0, 1.0, 0.75] * 2 + [0.5] * 4, "instrument": name})
+                               for name in "AB"], ignore_index=True)
+            long = pd.concat([a.assign(symbol="A"), b.assign(symbol="B")])
+            long = long.set_index([long.index, "symbol"]).sort_index()
+            for e in ENGINES:
+                for s, df, acts in ((one, a, table[table["instrument"] == "A"].drop(columns="instrument")),
+                                    (many, long, table), (pf, long, table)):
+                    with self.subTest(seed=seed, engine=e, name=s.name):
+                        whole = tc.compare(self, s, df, random.Random(seed), e, most=3, cols={"actions": acts})
+                        self.assertGreater((whole.trades["dividends"] != 0.0).sum(), 1)
+
+    def test_a_cut_inside_a_delay_and_a_worst_fill(self):
+        def late(cases):
+            for k, (name, s, df) in enumerate(cases):
+                for how in ({"delay": 1 + k % 5}, {"worst_fill": True}, {"delay": 2, "worst_fill": True}):
+                    try:
+                        yield (name, *how.items()), quiet(s._stressed, **how), df
+                    except ValueError:  # what no stress takes
+                        continue
+        made = [*late(sb.cases()[::3] + sb.panel_cases() + sb.account_cases()[::3] + sb.margin_cases()[::3])]
+        self.assertGreater(len(made), 40)
+        self.corpus(made, most=(1, 3, 40))
+        paid = [(label, s, df) for label, s, df, _ in dv.corpus()][::4]
+        self.corpus(late(paid), most=(1, 3))
+
+    def test_every_cut_of_a_trade_in_parts(self):
+        """Two chunks, cut at every row: inside the legs, the part, the add, the exit that waits for volume and the pay
+        date."""
+        def rules(t: Time, open: Price, high: Price, low: Price, close: Price, trade: weir.Trade):
+            return Orders(entry=where(close > lag(close, 2), 1.0, 0.0), pyramiding=3, stop=from_entry(-0.04),
+                          exit=weir.part(where(trade.bars == 4.0, 0.5, 0.0)),
+                          target=[leg(from_entry(0.01), 0.5), leg(from_entry(0.03))])
+
+        def thin(t: Time, open: Price, high: Price, low: Price, close: Price, volume: weir.Volume, trade: weir.Trade):
+            return Orders(entry=where(close > lag(close, 2), 1.0, 0.0), exit=trade.bars >= 5.0)
+        df = bars(40, seed=8, volume=np.where(np.arange(40) % 5 < 2, 2000.0, 300.0), _split=1.0, _cash=0.0)
+        df.iloc[10::7, -1] = 0.5
+        df.iloc[23, -2] = 2.0
+        for name, make, opts in (("parts", rules, {}), ("thin", thin, {"capacity": weir.Capacity(0.1, impact=0.1)})):
+            s = weir.Strategy(make, name, size=units(100), dividends="cash", **opts)
+            for e in ENGINES:
+                whole, said = tc.told(s.backtest, df, engine=e)
+                self.assertTrue(((whole.trades["exit_fills"] > 1) & (whole.trades["dividends"] != 0.0)).any())
+                for k in range(1, len(df)):
+                    with self.subTest(k, name=name, engine=e):
+                        res, got = tc.told(s.backtest, weir.chunks([df.iloc[:k], df.iloc[k:]]), engine=e, keep=True)
+                        self.assertEqual(got, said)
+                        tc.exact(self, res.outputs, whole.bars, "bars")
+                        tc.exact(self, res.trades, whole.trades, "trades")
+                        self.assertEqual(repr(res.open_trade), repr(whole.open_trade))
+
+    def test_research_operators(self):
+        """0024's operators, whose hidden group sizes are counted chunk by chunk and are in no output."""
+        import test_cross_section as cross
+        import test_cs_research as cr
+        self.corpus([(seed, cr.random_signal(seed), cross.program_panel(seed)) for seed in range(60)
+                     if len(cross.program_panel(seed))], {"W0921"})
+
+        def resid(close: Price, size: Ratio, sector: Category):
+            return weir.cs_winsorize(weir.cs_residual(close / lag(close, 1) - 1.0, size, absorb=sector), 0.1)
+
+        def book(open: Price, close: Price, size: Ratio, sector: Category):
+            r = weir.cs_residual(close / lag(close, 1) - 1.0, size, absorb=sector)
+            return Weights(where(weir.cs_bucket(r, 3) == 3, 0.2, 0.0))
+        df = CrossSectionsOfLabels().panel()
+        df.loc[df.index.get_level_values(0) == df.index[90][0], "size"] = 1.0  # collinear with the constant
+        for e in ENGINES:
+            self.corpus([("signal", weir.Signal(resid, "resid"), df), ("book", portfolio(book), df)], {"W0922"},
+                        engines=[e])
+
+    def test_the_order_checks(self):
+        """W0949 and W0957 on their own tests' strategies."""
+        import test_order_checks as oc
+        seen, plain = [], oc.told
+
+        def told(s, df, engine=None):
+            out = plain(s, df, engine)
+            for most in (1, 2, 5):
+                with warnings.catch_warnings(record=True) as w:
+                    warnings.simplefilter("always")
+                    s.backtest(weir.chunks(tc.cut(df, random.Random(most), most)), engine=engine)
+                self.assertEqual([str(x.message) for x in w if str(x.message)[:5] in ("W0949", "W0957")], out)
+            seen.extend(m[:5] for m in out)
+            return out
+        with mock.patch.object(oc, "told", told):
+            suite = unittest.defaultTestLoader.loadTestsFromModule(oc)
+            got = unittest.TestResult()
+            suite.run(got)
+        self.assertEqual([e[1][-900:] for e in got.failures + got.errors], [])
+        self.assertGreater(min(seen.count("W0949"), seen.count("W0957")), 5)
+
+
 class TrackedDatasets(unittest.TestCase):
     """0027's ledger and locked holdout with the runs that 0030 and 0031 add."""
 
@@ -396,6 +556,190 @@ class TrackedDatasets(unittest.TestCase):
             fills = SimBroker().fills(held, log[:200])
             reconcile(held, log[:200], fills)
             self.assertEqual(len(ds.ledger.entries()), n)  # a check of what traded, not a trial
+
+    @staticmethod
+    def held():
+        @strategy(size=units(10), sleeves=2)
+        def held(open: Price, high: Price, low: Price, close: Price):
+            return Orders(entry=where(close > rolling_mean(close, 5), 1.0, -1.0))
+        return held
+
+    def refused(self, ds, name, *sources):
+        """Each source is refused by name, whatever the chunks' size, and leaves no line in the ledger."""
+        n = len(ds.ledger.entries())
+        for source in sources:
+            with tempfile.TemporaryDirectory() as d:
+                with self.assertRaisesRegex(ValueError, f"{name}.* a tracked dataset"):
+                    quiet(self.held().backtest, source, **({"out": os.path.join(d, "out.parquet")} if HAS_PYARROW else {}))
+                self.assertEqual(os.listdir(d), [])
+        self.assertEqual(len(ds.ledger.entries()), n)
+
+    @unittest.skipUnless(HAS_PYARROW, "needs pyarrow")
+    def test_a_tracked_file_is_not_read_in_chunks(self):
+        """0032's result has no returns to record, and nothing would keep the holdout's rows out."""
+        for beside in (True, False):
+            with self.subTest(beside=beside), tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, "bars.parquet")
+                bars(300).drop(columns="t").to_parquet(path)
+                self.assertGreater(self.held().backtest(weir.read_parquet(path)).rows, 0)
+                ds = weir.dataset(path, track=True, holdout="2026-09-01", who="x",
+                                  **({} if beside else {"ledger_dir": os.path.join(d, "records")}))
+                self.refused(ds, "bars.parquet", weir.read_parquet(path), weir.read_parquet([path]), weir.read_parquet(d),
+                             weir.chunks(weir.read_parquet(path)), weir.read_parquet(path, filters=[("close", ">", 0.0)]))
+
+    def test_a_datasets_rows_are_not_read_in_chunks(self):
+        """Frames of an open dataset, whole or only the locked rows: one instrument's and a panel's, in chunks of a
+        timestamp and in large ones, of pandas and Polars."""
+        self.rows_in_chunks(parquet=False)
+
+    @unittest.skipUnless(HAS_PYARROW, "needs pyarrow")
+    def test_a_parquet_datasets_rows_are_not_read_in_chunks(self):
+        """The same of a Parquet file, and the file itself and a copy of it, in Arrow's chunks too."""
+        self.rows_in_chunks(parquet=True)
+
+    def rows_in_chunks(self, parquet):
+        name = "bars.parquet" if parquet else "bars.pkl"
+        for many in (False, True):
+            with self.subTest(many=many), tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, name)
+                df = bars(3000 if not many else 700).drop(columns="t")
+                other = bars(len(df), seed=2).drop(columns="t")
+                if many:
+                    df, other = (pd.concat({"a": x, "b": x * 1.5}, names=["i", "t"]).swaplevel().sort_index()
+                                 for x in (df, other))
+                df.to_parquet(path) if parquet else df.to_pickle(path)
+                start = df.index.get_level_values(-2 if many else 0)[-len(df) // 5]
+                ds = weir.dataset(path, track=True, holdout=start, who="x",
+                                  **({} if parquet else {"loader": pd.read_pickle}))
+                step = 2 if many else 1
+                cut = lambda x, k: weir.chunks([x[i:i + k] for i in range(0, len(x), k)])  # noqa: E731
+                locked = df[df.index.get_level_values(-2 if many else 0) >= start]
+                sources = [cut(df, 500), cut(ds.frame(), 500), cut(locked, 100), cut(locked[-60:], step),
+                           cut(pd.concat([df[:-200], other[-200:]]), 500), cut(df.astype(object), 1000)]
+                if parquet:
+                    copy = os.path.join(d, "copy.parquet")
+                    shutil.copy(path, copy)
+                    sources += [weir.chunks(list(weir.read_parquet(path, chunk_rows=400))),
+                                weir.read_parquet(copy, chunk_rows=70)]
+                if not many:
+                    sources += [cut(df.reset_index(names="when"), 500), cut(df.reset_index(drop=True), 500),
+                                cut(ds.frame().reset_index(drop=True), 7)]
+                    with contextlib.suppress(ImportError):
+                        import polars as pl
+                        sources.append(weir.chunks([pl.from_pandas(df.reset_index(names="when"))]))
+                self.refused(ds, name, *sources)
+                # other data at the same times is no dataset's, nor is a run after recognition was turned off, which the
+                # ledger says
+                self.assertEqual(quiet(self.held().backtest, cut(other, 500)).rows, len(df))
+                weir.ledger.recognise(False)
+                try:
+                    self.assertEqual(quiet(self.held().backtest, cut(df, 500)).rows, len(df))
+                    if parquet:
+                        self.refused(ds, name, weir.read_parquet(path))
+                finally:
+                    weir.ledger.recognise(True)
+
+    def test_rows_that_share_one_column_are_not_the_datasets(self):
+        """A program reads one column. Where a resampled copy, or other data with the same closes, holds the dataset's
+        values, it runs, as it does whole; a copy is still refused, whatever is read of it."""
+        def read(df, other, chunk_rows=None, columns=None, filters=()):
+            for column, _, least in filters:
+                df = df[df[column] > least]
+            if columns is not None:
+                df = df[[c for c in columns if c in df.columns]]
+            k = chunk_rows or len(df)
+            return weir.chunks([df[i:i + k] for i in range(0, len(df), k)])
+        self.one_column(read, "bars.pkl", pd.DataFrame.to_pickle, loader=pd.read_pickle)
+
+    @unittest.skipUnless(HAS_PYARROW, "needs pyarrow")
+    def test_a_file_that_shares_one_column_is_not_the_datasets(self):
+        """The same of Parquet files."""
+        def read(df, other, **how):
+            df.to_parquet(other)
+            return weir.read_parquet(other, **how)
+        self.one_column(read, "bars.parquet", pd.DataFrame.to_parquet)
+
+    def one_column(self, read, name, write, **opts):
+        @signal
+        def of_open(open: Price):
+            return rolling_mean(open, 3)
+
+        @signal
+        def of_close(close: Price):
+            return rolling_mean(close, 3)
+
+        n = 3000
+        rng = np.random.default_rng(1)
+        c = (100.0 * np.exp(np.cumsum(rng.normal(0, 0.004, n)))).round(2)
+        one = pd.DataFrame({"open": np.r_[100.0, c[:-1]] + 0.01, "close": c, "volume": rng.integers(1, 5000, n) * 1.0},
+                           index=pd.date_range("2024-01-01", periods=n, freq="h", name="t"))
+        agg = {"open": "first", "close": "last", "volume": "sum"}
+        near = {"left": (of_open, one.resample("2h").agg(agg)),
+                "right": (of_close, one.resample("2h", label="right", closed="right").agg(agg)),
+                "daily": (of_open, one.resample("D").agg(agg)),
+                "same closes": (of_close, one.assign(open=one.open + 3.0, volume=np.arange(n) * 1.0))}
+        for many in (False, True):
+            wide = (lambda x: pd.concat({"a": x, "b": x * 1.5}, names=["i", "t"]).swaplevel().sort_index()) if many \
+                else (lambda x: x)
+            with tempfile.TemporaryDirectory() as d:
+                path, other = os.path.join(d, name), os.path.join(d, "other.parquet")
+                write(wide(one), path)
+                ds = weir.dataset(path, track=True, holdout="2024-04-01", who="x", **opts)
+                lines = len(ds.ledger.entries())
+                for case, (sig, df) in near.items():
+                    df = wide(df)
+                    for how in ({}, {"chunk_rows": 70}, {"columns": [*df.index.names, sig.inputs[0][0]]},
+                                {"filters": [("volume", ">", 100.0)]}):
+                        if "columns" in how and not name.endswith(".parquet"):
+                            continue  # a frame of that column alone does hold the dataset's rows; a file has the others
+                        with self.subTest(case, many=many, **how):
+                            self.assertGreater(quiet(sig.backtest, read(df, other, **how)).rows, 0)
+                            self.assertGreater(quiet(sig.backtest, weir.chunks(read(df, other, **how))).rows, 0)
+                self.assertEqual(len(ds.ledger.entries()), lines)
+                copies = [wide(one), wide(one)[-len(wide(one)) // 4:], wide(one).drop(columns="volume")]
+                if not many:
+                    copies += [one.reset_index(names="when"), one.reset_index(drop=True)]
+                for i, df in enumerate(copies):
+                    for sig in (of_open, of_close):
+                        for how in ({}, {"chunk_rows": 70}, {"filters": [("close", ">", 0.0)]},
+                                    {"columns": [*(x for x in df.index.names if x), sig.inputs[0][0]]}):
+                            with self.subTest(copy=i, sig=sig.name, many=many, **how):
+                                with self.assertRaisesRegex(ValueError, f"{name}, a tracked dataset"):
+                                    quiet(sig.backtest, read(df, other, **how))
+
+    @unittest.skipUnless(HAS_PYARROW, "needs pyarrow")
+    def test_other_names_of_a_tracked_file(self):
+        """A link of either kind and a folder that is a dataset, in a process that hasn't opened it."""
+        with tempfile.TemporaryDirectory() as d:
+            path, folder = os.path.join(d, "bars.parquet"), os.path.join(d, "many")
+            os.makedirs(folder)
+            df = bars(300).drop(columns="t")
+            df.to_parquet(path)
+            os.link(path, os.path.join(d, "hard.parquet"))
+            os.makedirs(os.path.join(d, "links"))
+            links = [os.path.join(d, "links", "soft.parquet"), os.path.join(d, "links", "folder")]
+            for target, link in ((path, links[0]), (d, links[1])):
+                try:
+                    os.symlink(target, link)
+                except OSError:  # Windows without the right to
+                    links.remove(link)
+            df[:150].to_parquet(os.path.join(folder, "1.parquet"))
+            df[150:].to_parquet(os.path.join(folder, "2.parquet"))
+            ds = weir.dataset(path, track=True, holdout="2026-09-01", who="x")
+            two = weir.dataset(folder, track=True, holdout="2026-09-01", who="x", loader=pd.read_parquet)
+            with mock.patch.dict(weir.ledger._OPEN, clear=True):
+                self.refused(ds, "bars.parquet", weir.read_parquet(os.path.join(d, "hard.parquet")),
+                             weir.read_parquet(os.path.join(folder, "..", "bars.parquet")),
+                             *(weir.read_parquet(x if x.endswith(".parquet") else os.path.join(x, "bars.parquet"))
+                               for x in links))
+                self.refused(two, "many", weir.read_parquet(folder), weir.read_parquet(folder + os.sep),
+                             weir.read_parquet(os.path.join(folder, "2.parquet")))
+                for lost in ("ledger.jsonl", "manifest.json", "ledger-last.json"):  # one file of the record taken away
+                    at = os.path.join(path + ".weir", lost)
+                    os.rename(at, at + ".away")
+                    with self.assertRaisesRegex(ValueError, "bars.parquet is a tracked dataset"):
+                        self.held().backtest(weir.read_parquet(path))
+                    os.rename(at + ".away", at)
 
 
 if __name__ == "__main__":

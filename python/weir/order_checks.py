@@ -25,12 +25,17 @@ KEEP_NAN = {"lag", "rsum", "rmean", "rvar", "rstd", "rmin", "rmax", "ema", "ffil
             "trvar", "trstd", "trmin", "trmax", "tema"}
 
 
+def _broker(strategy) -> tuple:
+    """The broker's node number and its kernel."""
+    k = next(i for i, n in enumerate(strategy.ir.nodes) if n.op == "broker")
+    return k, engine_py.Broker(strategy.ir.nodes[k].params, engine_py._Overflow())
+
+
 def warn(strategy, res, stacklevel=3) -> None:
     """Both, for a finished backtest ``res`` (a ``Result`` or a ``PanelResult``)."""
-    k = next(i for i, n in enumerate(strategy.ir.nodes) if n.op == "broker")
-    broker = engine_py.Broker(strategy.ir.nodes[k].params, engine_py._Overflow())
-    warn_no_stop(strategy, res, broker, stacklevel + 1)
-    warn_dead_entry(strategy, res, k, broker, stacklevel + 1)
+    warn_no_stop(strategy, res, stacklevel + 1)
+    if len(res.bars) and not res.bars["entry_price"].notna().any():
+        warn_dead_entry(strategy, stacklevel + 1)
 
 
 # --- W0949 ---------------------------------------------------------------------------------------------------------
@@ -59,9 +64,15 @@ def without_stop(col, scaled=False, capped=False) -> tuple:
     return np.flatnonzero(new)[:closed], (counted & ~had)[1:closed + 1]
 
 
-def warn_no_stop(strategy, res, broker, stacklevel) -> None:
-    if broker.stop_mode == 0.0 or (broker.trail and broker.act_mode != 0.0):
-        return  # no `stop=`; or a trail that waits for `activate=`, which a trade may never reach
+def _has_stop(broker) -> bool:
+    """Whether every trade is meant to have a stop: `stop=`, and no trail that waits for `activate=`, which a trade may
+    never reach."""
+    return broker.stop_mode != 0.0 and not (broker.trail and broker.act_mode != 0.0)
+
+
+def warn_no_stop(strategy, res, stacklevel) -> None:
+    if not _has_stop(_broker(strategy)[1]):
+        return
     hit, count, first = 0, 0, None
     for bars in _instruments(res):
         starts, none = without_stop(lambda c: bars[c].to_numpy(dtype=float), strategy.ir.scaling,
@@ -75,11 +86,83 @@ def warn_no_stop(strategy, res, broker, stacklevel) -> None:
             when = when[0] if isinstance(when, tuple) else when
             first = when if first is None or when < first else first
     if hit:
-        warnings.warn(
-            f"W0949: `{strategy.name}` sets `stop=`, but {hit} of its {count} closed trades never had one (the first opened at "
-            f"{first}): at every close of the trade the stop was NaN, or the target beside it was. Give both a value at "
-            "every close from the one that decides the entry on, or use `frozen=True`, or leave `stop=` out", WeirWarning,
-            stacklevel=stacklevel)
+        say_no_stop(strategy, hit, count, first, stacklevel + 1)
+
+
+def say_no_stop(strategy, hit, count, first, stacklevel) -> None:
+    warnings.warn(
+        f"W0949: `{strategy.name}` sets `stop=`, but {hit} of its {count} closed trades never had one (the first opened at "
+        f"{first}): at every close of the trade the stop was NaN, or the target beside it was. Give both a value at "
+        "every close from the one that decides the entry on, or use `frozen=True`, or leave `stop=` out", WeirWarning,
+        stacklevel=stacklevel)
+
+
+class Stops:
+    """``warn_no_stop`` for a backtest read in chunks (design 0032): ``without_stop`` from chunk to chunk, with each
+    instrument's last trade carried into the next one."""
+
+    def __init__(self, strategy, lanes):
+        self.s, self.on = strategy, _has_stop(_broker(strategy)[1])
+        self.open, self.held = np.zeros(lanes, dtype=bool), np.zeros(lanes, dtype=bool)
+        self.counted, self.had = np.zeros(lanes, dtype=bool), np.zeros(lanes, dtype=bool)
+        self.since = np.zeros(lanes, dtype=np.int64)
+        self.labels: list = [None] * lanes
+        self.hit = self.count = 0
+        self.first = None  # (its row, its label)
+
+    def take(self, cols, lane, row, label) -> None:
+        if not self.on or not len(lane):
+            return
+        order = np.argsort(lane, kind="stable")
+        col = lambda n: np.asarray(cols[n], dtype=float)[order]  # noqa: E731
+        of, held = lane[order], col("position") != 0.0
+        new = ~np.isnan(col("entry_price"))
+        if self.s.ir.scaling:
+            new &= col("entries") <= 1.0
+        seen = held & ~np.isnan(col("equity"))
+        if self.s.capacity is not None:
+            seen &= col("next_exit") != 1.0
+        at = np.flatnonzero(new | np.r_[True, of[1:] != of[:-1]])  # where a trade, or an instrument, begins
+        part = np.zeros(len(of), dtype=np.intp)
+        part[at] = 1
+        part = np.cumsum(part) - 1
+        counted = np.bincount(part[seen], minlength=len(at)) > 0
+        had = np.bincount(part[held & ~np.isnan(col("stop"))], minlength=len(at)) > 0
+        starts, whose = new[at], of[at]
+        on = np.flatnonzero(~starts)  # rows of the trade the chunk before left
+        self.counted[whose[on]] |= counted[on]
+        self.had[whose[on]] |= had[on]
+        ended = np.unique(whose[starts])
+        self._end(ended[self.open[ended]])
+        last = np.r_[whose[1:] != whose[:-1], True]
+        done = np.flatnonzero(starts & ~last)
+        none = done[counted[done] & ~had[done]]
+        self.count += len(done)
+        self.hit += len(none)
+        for k in none[np.argsort(row[order[at[none]]])][:1].tolist():
+            self._first(int(row[order[at[k]]]), label(order[at[k]]))
+        for k in np.flatnonzero(starts & last).tolist():
+            j = whose[k]
+            self.open[j], self.counted[j], self.had[j] = True, counted[k], had[k]
+            self.since[j], self.labels[j] = row[order[at[k]]], label(order[at[k]])
+        end = np.r_[of[1:] != of[:-1], True]
+        self.held[of[end]] = held[end]
+
+    def _first(self, row, label) -> None:
+        if self.first is None or row < self.first[0]:
+            self.first = row, label
+
+    def _end(self, lanes) -> None:
+        self.count += len(lanes)
+        for j in lanes[self.counted[lanes] & ~self.had[lanes]].tolist():
+            self.hit += 1
+            self._first(int(self.since[j]), self.labels[j])
+
+    def warn(self, stacklevel) -> None:
+        if self.on:
+            self._end(np.flatnonzero(self.open & ~self.held))
+        if self.hit:
+            say_no_stop(self.s, self.hit, self.count, self.first[1], stacklevel + 1)
 
 
 def _instruments(res):
@@ -177,10 +260,9 @@ WHY = {"entry": "`entry=` is never true while there is no position",
        "entry_type": "the entry's price is NaN while there is no position"}
 
 
-def warn_dead_entry(strategy, res, k, broker, stacklevel) -> None:
-    if not strategy.ir.trade_state or not len(res.bars) or res.bars["entry_price"].notna().any():
-        return
-    why = dead_entry(strategy.ir.nodes, k, broker)
+def warn_dead_entry(strategy, stacklevel) -> None:
+    """For a backtest without an entry."""
+    why = dead_entry(strategy.ir.nodes, *_broker(strategy)) if strategy.ir.trade_state else None
     if why is not None:
         warnings.warn(
             f"W0957: `{strategy.name}` can never open a trade: {WHY[why]}. A comparison with a trade's NaN value is NaN. "

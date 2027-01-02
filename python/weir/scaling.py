@@ -454,12 +454,17 @@ def warn_merged(strategy, bars, stacklevel=3) -> None:
     hit = np.flatnonzero(bars["leg_merged"].to_numpy(dtype=float) != 0.0)
     if not len(hit):
         return
+    index = bars.index
+    first = index[hit[0]] if index is not None and type(index).__name__ != "RangeIndex" else int(hit[0])
+    say_merged(strategy, len(hit), first, stacklevel + 1)
+
+
+def say_merged(strategy, count, first, stacklevel) -> None:
+    """``warn_merged`` from the number of entries and the first one's bar."""
     import warnings
 
     from .diagnostics import WeirWarning
-    index = bars.index
-    first = index[hit[0]] if index is not None and type(index).__name__ != "RangeIndex" else int(hit[0])
-    warnings.warn(f"W0956: `{strategy.name}` had {len(hit)} entr{'y' if len(hit) == 1 else 'ies'} (the first at "
+    warnings.warn(f"W0956: `{strategy.name}` had {count} entr{'y' if count == 1 else 'ies'} (the first at "
                   f"{first}) with a target leg of 0 units: its fraction rounded to 0 lots, or was NaN, zero or "
                   "negative. The leg was merged into the next one (design 0036, D14)",
                   WeirWarning, stacklevel=stacklevel)

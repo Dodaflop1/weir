@@ -230,6 +230,7 @@ mod calendar;
 mod chain;
 mod chain_api;
 mod client_order_id;
+mod chunks;
 mod cs;
 mod event_api;
 mod events;
@@ -244,6 +245,7 @@ mod stream;
 pub use chain::{ContractBar, Refusal as ChainRefusal, Roll as ChainRoll, RollReason, STAGE_COLUMNS};
 pub use chain_api::{ChainBars, ChainOpenInterest, ChainRun, DEFAULT_CHAIN_BARS, DEFAULT_OPEN_INTEREST};
 pub use client_order_id::order_id;
+pub use chunks::{BatchRun, PanelBatchRun};
 pub use event_api::{EventColumns, EventField, EventInput, EventPush, EventRowReason, GlobalEventReason, TakenEvent};
 pub use events::DEFAULT_EVENT_CAPACITY;
 #[doc(hidden)]
@@ -556,12 +558,7 @@ impl Program {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn backtest(&self, inputs: &[&[f64]], out: &mut [f64]) -> Result<Overflows, TickError> {
-        self.no_events()?;
-        let t = self.rows_of(inputs, out.len())?;
-        check_columns(&self.inner.time_inputs, inputs, &[])?;
-        self.check_timeframes(inputs, &[])?;
-        let o = batch::run(&self.inner.ir, inputs, t, out);
-        Ok(Overflows { count: o.count, first_row: (o.count > 0).then_some(o.first_row) })
+        self.batch_run().run(inputs, out)
     }
 
     /// A program with event inputs runs with their tables ([`Program::backtest_events`]).
@@ -656,7 +653,7 @@ impl Program {
         }
         if !self.inner.ir.tf.is_empty() {
             let lane_rows = |lane: usize| (0..rows).filter(move |&r| presence[lane * rows + r]).map(move |r| (r, lane * rows + r));
-            self.check_panel_timeframes(inputs, lanes, lane_rows)?;
+            self.check_panel_timeframes(inputs, lanes, lane_rows, |_, _| f64::NEG_INFINITY)?;
         }
         let o = panel::run(&self.inner.ir, inputs, presence, lanes, rows, out);
         Ok(PanelOverflows { count: o.count, first: o.first })
@@ -754,15 +751,18 @@ impl Program {
     fn panel_long(&self, inputs: &[&[f64]], row: &[usize], lane: &[usize], lanes: usize, rows: usize,
                   select: Option<&[usize]>, out: &mut [f64]) -> Result<PanelOverflows, TickError> {
         self.no_events()?;
-        self.check_panel_long(inputs, row, lane, lanes, rows, select, out.len())?;
+        self.check_panel_long(inputs, row, lane, lanes, rows, select, out.len(), &[])?;
         let o = panel::run_long(&self.inner.ir, inputs, row, lane, lanes, rows, select, out, None);
         Ok(PanelOverflows { count: o.count, first: o.first })
     }
 
-    /// The checks of a long panel's backtest, before anything runs.
+    /// The checks of a long panel's backtest, before anything runs. `last`:
+    /// each lane's last value of every time input, lane after lane, where the
+    /// cells continue a run in chunks (empty for a backtest).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_panel_long(&self, inputs: &[&[f64]], row: &[usize], lane: &[usize], lanes: usize,
-                                   rows: usize, select: Option<&[usize]>, out_len: usize) -> Result<(), TickError> {
+                                   rows: usize, select: Option<&[usize]>, out_len: usize, last: &[f64])
+                                   -> Result<(), TickError> {
         let (n, cells) = (self.inner.inputs.len(), row.len());
         let k = select.map_or(self.inner.outputs.len(), |s| s.len());
         if inputs.len() != n {
@@ -812,9 +812,11 @@ impl Program {
                 by_lane[cursor[l]] = i;
                 cursor[l] += 1;
             }
-            for &input in &self.inner.time_inputs {
+            let k = self.inner.time_inputs.len();
+            let before = |l: usize, j: usize| last.get(l * k + j).copied().unwrap_or(f64::NEG_INFINITY);
+            for (j, &input) in self.inner.time_inputs.iter().enumerate() {
                 for l in 0..lanes {
-                    let mut last = f64::NEG_INFINITY;
+                    let mut last = before(l, j);
                     for &i in &by_lane[first[l]..first[l + 1]] {
                         let got = inputs[input][i];
                         if got.is_nan() {
@@ -829,7 +831,7 @@ impl Program {
             }
             if !self.inner.ir.tf.is_empty() {
                 let lane_rows = |l: usize| by_lane[first[l]..first[l + 1]].iter().map(|&i| (row[i], i));
-                self.check_panel_timeframes(inputs, lanes, lane_rows)?;
+                self.check_panel_timeframes(inputs, lanes, lane_rows, before)?;
             }
         }
         Ok(())
@@ -881,17 +883,17 @@ impl Program {
     /// The same checks on a panel: `lane_rows(l)` lists lane l's present
     /// cells in time order as `(grid row, index in the columns)`. The spacing
     /// is checked lane by lane, the range in time order, as the Python engine
-    /// reports them.
+    /// reports them. `before(l, j)`: lane l's last value of time input j
+    /// (a position in `time_inputs`) before these cells.
     fn check_panel_timeframes<I: Iterator<Item = (usize, usize)>>(&self, columns: &[&[f64]], lanes: usize,
-                                                                   lane_rows: impl Fn(usize) -> I)
+                                                                   lane_rows: impl Fn(usize) -> I,
+                                                                   before: impl Fn(usize, usize) -> f64)
                                                                    -> Result<(), TickError> {
         let inner = &self.inner;
         for c in &inner.ir.tf {
-            if !inner.time_inputs.contains(&c.input) {
-                continue;
-            }
+            let Some(j) = inner.time_inputs.iter().position(|&i| i == c.input) else { continue };
             for lane in 0..lanes {
-                let mut prev = f64::NEG_INFINITY;
+                let mut prev = before(lane, j);
                 for (row, i) in lane_rows(lane) {
                     let got = columns[c.input][i];
                     if got - prev < c.bar {
@@ -2348,3 +2350,5 @@ mod dividend_tests;
 mod trade_tests;
 #[cfg(test)]
 mod scaling_tests;
+#[cfg(test)]
+mod chunks_tests;

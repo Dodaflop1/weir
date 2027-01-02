@@ -193,6 +193,12 @@ At declaration the manifest stores, for up to 1,024 rows of the visible part and
 
 When a frame (not a `Dataset`) is passed to `backtest` or `weir.sweep` and the registry is not empty, the entry point looks up the sampled timestamps in the frame's index (a sorted search) and compares the hashes of the columns with matching names. A visible match is recorded as a run on that dataset, with the frame's own fingerprint. A holdout match warns W0927 and writes an `untracked` line. The prototype matched 64 rows in 1.9 ms row by row (§5.3), and a vectorised lookup of 2,048 is a few milliseconds per run. When no tracked dataset is open, the check costs one empty-registry test.
 
+**Backtests in chunks** (design 0032). A run in chunks keeps neither its rows nor the returns a ledger line is made of, so it can't be recorded, and it would read past a locked holdout. It is refused, by the dataset's name:
+
+- **`weir.read_parquet` of a tracked file:** before anything is read. The dataset is known by the ledger beside the file, also through a symbolic link, a hard link in the same folder or the folder it is in, or because it is open. Turning recognition off doesn't change this.
+- **Rows of an open dataset** in `weir.chunks`, or in a copy of its file: each chunk is compared with the samples above and the matches are added up, so chunks of one row are told too. The run is refused when at least half of the sampled rows found in it agree: as soon as 64 are found, or at its end, before it gives a result or leaves a file. A Parquet file is read again before it is refused, with the columns the program doesn't read: a resampled copy keeps the closes (or the opens) at its own times and isn't the dataset's rows, and it runs here as it does whole.
+- **Not noticed,** as with plain frames: a copy, a hard link in another folder or a list of frames when the dataset isn't open in the process, a ledger in another folder (`ledger_dir=`) that isn't open, values that were changed, a single instrument cut out of a panel, and a stretch so short that it holds no sampled row.
+
 ## 5. Measurements (throwaway scripts, not committed)
 
 ### 5.1 The pooled maxima equal the joint draws, and what they cost

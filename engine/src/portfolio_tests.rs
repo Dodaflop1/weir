@@ -153,7 +153,7 @@ fn portfolio_panel(seed: u64) -> Panel {
 }
 
 /// The cases the checks run over: (seed, program, long only, absent lanes trade at their last close, panel).
-fn cases(seeds: std::ops::Range<u64>) -> impl Iterator<Item = (u64, Program, bool, bool, Panel)> {
+pub(crate) fn cases(seeds: std::ops::Range<u64>) -> impl Iterator<Item = (u64, Program, bool, bool, Panel)> {
     seeds.map(|s| {
         let (p, long_only, last_close) = random_program(s);
         (s, p, long_only, last_close, portfolio_panel(s))

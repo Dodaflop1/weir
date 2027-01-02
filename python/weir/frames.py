@@ -199,6 +199,7 @@ def source(data) -> tuple[dict, object]:
         return {c: data[c] for c in data.columns}, time_index(data.index)
     if isinstance(data, dict):
         return dict(data), None
+    whole_table(data)
     raise TypeError("pass a pandas or Polars DataFrame, a pyarrow Table or RecordBatch, a dict of arrays, or "
                     "keyword arrays")
 
@@ -226,6 +227,14 @@ def refuse_labels(name: str, data, cols) -> None:
             ["cross-validation's models are trained on later data, or judged only on rows whose label came to be "
              "known: no strategy could have had these predictions",
              "use `weir.ml.walk_forward_predict`, whose models are trained on the past alone, and pass its `.table`"])])
+
+
+def whole_table(data, what: str = "this") -> None:
+    """Refuse data read in chunks (``weir.read_parquet``, ``weir.chunks``) where a whole table is needed."""
+    from .chunked import Chunks
+    if isinstance(data, Chunks):
+        raise TypeError(f"{what} needs the whole table: data read in chunks (`weir.read_parquet`, `weir.chunks`) is for "
+                        "`backtest` alone. Load it first, such as with `pd.read_parquet`")
 
 
 def pandas_table(data, what: str, name: str, indexed: str = "", series: bool = False):

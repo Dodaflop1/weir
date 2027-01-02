@@ -65,27 +65,47 @@ def _needs(c) -> str:
     return f"`{c.name}` needs {c.bound[0]}"
 
 
-def messages(name, ir, hidden, row, at) -> list:
-    """The warnings' messages, one per case: ``row`` is each value's timestamp (a number that grows with it) and
-    ``at`` writes one."""
+# the warnings' cases: the kinds of check each reads, and whether it counts the singular regressions
+CASES = (((CHECK_SHORT, CHECK_FIT), False), ((CHECK_CLIP,), False), ((CHECK_FIT,), True))
+
+
+def tally(ir, hidden, row) -> dict:
+    """Case -> ``({position of a check among those: its groups}, the first row of any)``, for the cases with a hit.
+    ``row`` is each value's timestamp (a number that grows with it). Tallies of rows that share no timestamp add up."""
+    out = {}
+    at = {id(c): k for k, c in enumerate(ir.cs_checks)}
+    for case, (kinds, singular) in enumerate(CASES):
+        found = list(_found(ir, hidden, kinds, singular))
+        if found:
+            out[case] = {at[id(c)]: _groups(n, hit) for c, n, hit in found}, min(int(row[hit].min()) for _, _, hit in found)
+    return out
+
+
+def texts(name, ir, found, at) -> list:
+    """The warnings' messages, one per case of ``tally``; ``at`` writes a row."""
     out = []
 
-    def case(code, found, text):
-        found = list(found)
-        if found:
-            total = sum(_groups(n, hit) for _, n, hit in found)
-            first = min(int(row[hit].min()) for _, _, hit in found)
-            ops = ", ".join(dict.fromkeys(f"`{c.name}`" for c, _, _ in found))
-            needs = "; ".join(dict.fromkeys(_needs(c) for c, _, _ in found))
+    def case(k, code, text):
+        if k in found:
+            groups, first = found[k]
+            total = sum(groups.values())
+            checks = [ir.cs_checks[i] for i in sorted(groups)]
+            ops = ", ".join(dict.fromkeys(f"`{c.name}`" for c in checks))
+            needs = "; ".join(dict.fromkeys(_needs(c) for c in checks))
             out.append(f"{code}: `{name}`: {total} group{'s' if total != 1 else ''} of instruments "
                        f"{text(ops, needs)}; the first at {at(first)}")
 
-    case("W0921", _found(ir, hidden, (CHECK_SHORT, CHECK_FIT)),
-         lambda ops, needs: f"had too few members and got NaN ({needs})")
-    case("W0921", _found(ir, hidden, (CHECK_CLIP,)),
+    case(0, "W0921", lambda ops, needs: f"had too few members and got NaN ({needs})")
+    case(1, "W0921",
          lambda ops, needs: f"had too few members for {ops} to clip any (a tail of q clips floor(q * n) of n values), "
                             "so their values passed through")
-    case("W0922", _found(ir, hidden, (CHECK_FIT,), singular=True),
+    case(2, "W0922",
          lambda ops, needs: f"had collinear exposures in {ops} and got NaN (an exposure that is constant in the "
                             "group, a combination of the others, or infinite)")
     return out
+
+
+def messages(name, ir, hidden, row, at) -> list:
+    """The warnings' messages, one per case: ``row`` is each value's timestamp (a number that grows with it) and
+    ``at`` writes one."""
+    return texts(name, ir, tally(ir, hidden, row), at)

@@ -24,6 +24,7 @@ research.information_coefficient = _evaluation.information_coefficient
 research.random_entry_control = _evaluation.random_entry_control
 del _evaluation
 from .checks import CheckReport, check_data
+from .chunked import ChunkedResult, Chunks, chunks, read_parquet
 from .compiler import IR, LiveSignal, Signal, signal
 from .diagnostics import EngineWarning, WeirError, WeirWarning, explain_error
 from .ledger import Dataset, dataset
@@ -104,4 +105,5 @@ __all__ = [
     "sweep", "SweepResult", "Returns",
     "check_data", "CheckReport", "dataset", "Dataset",
     "training_set", "TrainingSet", "labels", "ml",
+    "read_parquet", "chunks", "Chunks", "ChunkedResult",
 ]

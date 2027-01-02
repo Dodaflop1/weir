@@ -119,6 +119,8 @@ GROUPS: list[tuple[str, str, list[str]]] = [
      ["sweep", "SweepResult", "dataset", "Dataset", "Returns", "check_data", "CheckReport", "research"]),
     ("Training sets", "Features and labels for a model, from one function that keeps them apart.",
      ["training_set", "TrainingSet"]),
+    ("Data larger than memory", "Backtests that read their data in chunks.",
+     ["read_parquet", "chunks", "Chunks", "ChunkedResult"]),
     ("Errors and snapshots", "",
      ["WeirError", "WeirWarning", "EngineWarning", "explain_error", "SnapshotError", "WrongProgramError",
       "WrongKindError", "UnsupportedVersionError", "CorruptSnapshotError", "TruncatedSnapshotError"]),

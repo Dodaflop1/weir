@@ -618,3 +618,9 @@ accurate algorithm. `rolling_meandev` and `rolling_weighted` are O(n) per tick b
 - The nodes between the trade and the broker run one bar at a time instead of a block at a time (design 0036, D11). The indicators still run as columns, so the cost is set by how much of the program reads the trade, not by its size.
 - The Python engine isn't timed at 10,000,000 rows: it holds every column as Python floats, about 20 GB by their count, more than the machine's memory.
 - A strategy without a `Trade` takes 2 to 3% longer than before the broker's step was split in two (168 ms against 173 ms at 1,000,000 rows, five runs of each in turn).
+
+## Backtests in chunks (design 0032)
+
+`python bench/chunked_bench.py single 100000000 --hash`, and `panel 5000 250` for the one-year minute panel. The table and what it shows are in [design 0032, §9](../docs/design/0032-chunked-input.md#9-phases-1-to-3-as-built).
+
+The panel schedule's block size (`BLOCK_CELLS`, 2^18 cells) was run on six panels of 1M to 2M cells (20 to 3,000 instruments) against the unblocked schedule before it: every one was faster (4% to 34%) with less memory. Other sizes were not compared.
